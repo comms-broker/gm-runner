@@ -59,6 +59,8 @@ type supervisor struct {
 	owner      ownerCheck
 	ownerToken uint64
 	ownerStop  func()
+	ownerLeft  time.Duration
+	ownerArmed time.Time
 	justPaired bool
 
 	budget        bool
@@ -217,6 +219,7 @@ func (e *Engine) teardown() {
 		s.dialCancel = nil
 	}
 	s.phase, s.connEpoch, s.phoneDown = connNone, 0, false
+	e.ownerClock()
 	_ = safego.Call("engine.client", func() error {
 		e.client.Disconnect()
 		return nil
@@ -241,16 +244,31 @@ func (e *Engine) cancelOwnerTimer() {
 	}
 }
 
-func (e *Engine) armOwnerTimer() {
+func (e *Engine) ownerPending() {
 	s := &e.sv
 	e.cancelOwnerTimer()
-	token := s.ownerToken
-	s.ownerStop = e.after(OwnerCheckWindow, func() {
-		if s.ownerToken == token && s.owner == ownerPending && !s.stopped {
-			e.log.Warn("the owner number was not seen in time", slog.String("event", "owner_unknown"))
-			e.rejectOwner(RejectOwnerMismatch)
-		}
-	})
+	s.owner, s.ownerLeft = ownerPending, OwnerCheckWindow
+}
+
+func (e *Engine) ownerClock() {
+	s := &e.sv
+	run := s.owner == ownerPending && s.phase == connUp && !s.phoneDown && !s.stopped
+	switch {
+	case run && s.ownerStop == nil:
+		s.ownerToken++
+		token := s.ownerToken
+		s.ownerArmed = e.clock.Now()
+		s.ownerStop = e.after(max(s.ownerLeft, 0), func() {
+			if s.ownerToken == token && s.owner == ownerPending && !s.stopped {
+				s.ownerStop = nil
+				e.log.Warn("the owner number was not seen in time", slog.String("event", "owner_unknown"))
+				e.rejectOwner(RejectOwnerMismatch)
+			}
+		})
+	case !run && s.ownerStop != nil:
+		s.ownerLeft -= e.clock.Now().Sub(s.ownerArmed)
+		e.cancelOwnerTimer()
+	}
 }
 
 func (e *Engine) dial() {
@@ -271,7 +289,7 @@ func (e *Engine) dial() {
 			e.verifyOwner()
 		}
 	case s.owner != ownerPending:
-		s.owner = ownerPending
+		e.ownerPending()
 		e.admit.close()
 	}
 	e.admit.forget()
@@ -331,14 +349,12 @@ func (e *Engine) dialed(epoch uint64, err error) {
 func (e *Engine) up() {
 	s := &e.sv
 	s.phase, s.upSince = connUp, e.clock.Now()
-	if s.owner == ownerPending && !s.justPaired && s.ownerStop == nil {
-		e.armOwnerTimer()
-	}
 	e.settle()
 }
 
 func (e *Engine) settle() {
 	s := &e.sv
+	e.ownerClock()
 	switch {
 	case s.phase != connUp || s.owner != ownerVerified:
 		e.setState(StateConnecting, ReasonNone)
@@ -688,9 +704,8 @@ func (e *Engine) paired0(ev Paired) {
 	if slices.Contains(ev.Numbers, e.owner) || slices.Contains(e.clientNumbers(), e.owner) {
 		e.verifyOwner()
 	} else {
-		s.owner = ownerPending
+		e.ownerPending()
 		e.admit.close()
-		e.armOwnerTimer()
 	}
 	e.dial()
 }

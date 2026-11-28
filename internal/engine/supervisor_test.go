@@ -381,6 +381,48 @@ func TestOwnerNumberNeverLearned(t *testing.T) {
 	h.wait(engine.StateUnpaired, "", false)
 }
 
+func TestOwnerWindowCountsOnlyTimeConnected(t *testing.T) {
+	c := newMock(false)
+	h := newHarness(t, c)
+	h.start(0)
+	epoch := pairQR(t, h)
+	c.setPaired(true)
+	c.emit(engine.Paired{Epoch: epoch})
+	first := c.nextConnect(t)
+	h.clock.Advance(2 * engine.OwnerCheckWindow)
+	h.flush()
+	if st := h.e.Status(); st.State != engine.StateConnecting || !st.Paired || h.notes.Count("rejected") != 0 {
+		t.Fatal("the owner window ran out before any connection was up")
+	}
+	first.reply <- nil
+	h.clock.WaitTimer(t, engine.OwnerCheckWindow)
+	h.clock.Advance(engine.OwnerCheckWindow - 20*time.Second)
+	c.emit(engine.PhoneUnreachable{Epoch: first.epoch})
+	h.flush()
+	h.clock.Advance(engine.OwnerCheckWindow)
+	c.emit(engine.PhoneReachable{Epoch: first.epoch})
+	h.clock.WaitTimer(t, 20*time.Second)
+	h.clock.Advance(10 * time.Second)
+	c.emit(engine.Disconnected{Epoch: first.epoch})
+	h.clock.WaitTimer(t, 2*time.Second)
+	h.clock.Advance(engine.OwnerCheckWindow + 7*time.Second)
+	second := c.nextConnect(t)
+	h.flush()
+	if st := h.e.Status(); st.State != engine.StateConnecting || !st.Paired || h.notes.Count("rejected") != 0 {
+		t.Fatal("the owner window ran while the connection was down")
+	}
+	second.reply <- nil
+	h.clock.WaitTimer(t, 10*time.Second)
+	h.clock.Advance(10*time.Second - time.Millisecond)
+	h.flush()
+	if st := h.e.Status(); st.State != engine.StateConnecting || !st.Paired || h.notes.Count("rejected") != 0 {
+		t.Fatal("the owner window ended early")
+	}
+	h.clock.Advance(time.Millisecond)
+	h.notes.WaitFor(t, enginetest.Note{Kind: "rejected", Reason: engine.RejectOwnerMismatch})
+	h.wait(engine.StateUnpaired, "", false)
+}
+
 func TestOwnerVerifiedRedialsAfterRefusals(t *testing.T) {
 	c := newMock(false)
 	h := newHarness(t, c)

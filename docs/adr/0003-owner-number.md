@@ -28,8 +28,11 @@ and Google-account pairing yields an account e-mail and a phone id.
   absent, whether the check is pending or already passed (a SIM swap). A partial set never
   rejects, because a dual-SIM phone reveals its other SIM's number later; stored numbers
   are always treated as partial.
-- If the expected number is not seen within 60 seconds of pairing (or of the first
-  connection of a stored session that has not been verified), the engine fails closed
+- The 60 second window measures only time spent observing the phone: it runs while a
+  connection is up and the phone is reachable, pauses while dialing, backing off,
+  disconnected or `phone_unreachable`, and starts afresh each time the check becomes
+  pending (after pairing, or a dial whose stored numbers lack the expected one).
+- If the expected number is not seen within that window, the engine fails closed
   exactly like a mismatch: `disconnected(owner_mismatch)`, a `PairingRejected` notification,
   a remote unpair retried with backoff until it succeeds, the session wiped, then
   `unpaired`.
