@@ -31,3 +31,12 @@ func DecodePlaintext(pt []byte) (string, []byte, []byte, error) {
 func (k *KV) LookupKeyForTest(bucket string, name []byte) []byte {
 	return k.sealer.LookupKey(bucket, name)
 }
+
+func AuxPID(s *Store) uint32 {
+	s.aux.lock.lockUncancellable()
+	defer s.aux.lock.unlock()
+	if s.aux.conn == nil || s.aux.conn.IsClosed() {
+		return 0
+	}
+	return s.aux.conn.PgConn().PID()
+}
