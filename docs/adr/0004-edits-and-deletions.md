@@ -20,6 +20,14 @@ connector distinguishes them by comparing a stored text hash and media ids
 - First sighting: `Message` (with `Fingerprint`). Same fingerprint: nothing (status,
   reaction or duplicate). Different fingerprint: `Edit` with the full new content.
   `MESSAGE_DELETED`: `Revoke`. Reactions are ignored.
+- `MESSAGE_DELETED` is dropped while the phone re-syncs its database: between the
+  `MOBILE_DATABASE_SYNC_STARTED` and `MOBILE_DATABASE_SYNC_COMPLETE` user alerts the phone
+  reports messages it still holds as deleted, and the connector ignores deletions in that
+  window (`handlegmessages.go`). The flag survives reconnects, is cleared by pairing and
+  wipe, and expires one hour after the start alert so a lost completion alert cannot hide
+  real deletions forever (the connector has no such limit). The connector's second window,
+  its own conversation list sync, does not exist here: the adapter never lists
+  conversations.
 - `OUTGOING_DELETED` and `INCOMING_DELETED` are dropped: the connector does not treat them
   as revocations and their meaning is not established. Tombstones (200–299), drafts and
   auto-downloading MMS placeholders are dropped; the completed MMS arrives later.

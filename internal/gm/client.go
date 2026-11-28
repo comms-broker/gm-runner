@@ -23,6 +23,7 @@ const (
 	QRRefreshInterval = 30 * time.Second
 	PairSettleDelay   = 2 * time.Second
 	ConnectTimeout    = 90 * time.Second
+	DatabaseSyncLimit = time.Hour
 	maxFingerprints   = 8192
 	maxConversations  = 2048
 )
@@ -50,6 +51,7 @@ type Client struct {
 	conn     *connection
 	pair     *pairing
 	pairedAt time.Time
+	dbSync   time.Time
 	seen     *boundedMap[string]
 	convs    *boundedMap[*gmproto.Conversation]
 }
@@ -272,6 +274,15 @@ func (c *Client) dispatch(cn *connection, evt any) {
 	case *gmproto.Settings:
 		c.learn(cn, selfNumbersFromSettings(e))
 		return
+	case *gmproto.UserAlertEvent:
+		switch e.GetAlertType() {
+		case gmproto.AlertType_MOBILE_DATABASE_SYNC_STARTED:
+			c.setDatabaseSync(true)
+			return
+		case gmproto.AlertType_MOBILE_DATABASE_SYNC_COMPLETE:
+			c.setDatabaseSync(false)
+			return
+		}
 	}
 	effect, ev := translateStatus(evt, cn.epoch, cn.google)
 	switch effect {
@@ -307,7 +318,25 @@ func (c *Client) onConversation(cn *connection, conv *gmproto.Conversation) {
 	}
 }
 
+func (c *Client) setDatabaseSync(on bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.dbSync = time.Time{}
+	if on {
+		c.dbSync = time.Now()
+	}
+}
+
+func (c *Client) syncingDatabase() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.dbSync.IsZero() && time.Since(c.dbSync) < DatabaseSyncLimit
+}
+
 func (c *Client) onMessage(cn *connection, m *libgm.WrappedMessage) {
+	if m.GetMessageStatus().GetStatus() == gmproto.MessageStatusType_MESSAGE_DELETED && c.syncingDatabase() {
+		return
+	}
 	conv, _ := c.convs.get(m.GetConversationID())
 	chat, err := engine.NewChatID(m.GetConversationID())
 	if err != nil {
@@ -356,7 +385,7 @@ func (c *Client) commit(ctx context.Context, p *pairing, auth *libgm.AuthData) {
 	c.mu.Lock()
 	ok := c.pair == p && c.auth == nil && ctx.Err() == nil
 	if ok {
-		c.auth, c.numbers, c.pair, c.pairedAt = auth, nil, nil, time.Now()
+		c.auth, c.numbers, c.pair, c.pairedAt, c.dbSync = auth, nil, nil, time.Now(), time.Time{}
 		c.seen.reset()
 		c.convs.reset()
 	}
@@ -495,7 +524,7 @@ func (c *Client) Wipe() {
 	c.Disconnect()
 	c.mu.Lock()
 	had := c.auth != nil
-	c.auth, c.numbers = nil, nil
+	c.auth, c.numbers, c.dbSync = nil, nil, time.Time{}
 	c.seen.reset()
 	c.convs.reset()
 	c.mu.Unlock()

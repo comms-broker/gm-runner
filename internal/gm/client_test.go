@@ -419,11 +419,7 @@ func TestStoredSessionAndWipe(t *testing.T) {
 
 func TestDeliverRefusesOnTaintedConnection(t *testing.T) {
 	c, _ := storedClient(t, newFakeGoogle())
-	cli, gate := c.newLibgm(pairedAuth())
-	cn := &connection{epoch: 1, cli: cli, gate: gate, ready: make(chan error, 1)}
-	c.mu.Lock()
-	c.conn = cn
-	c.mu.Unlock()
+	cn, gate := testConnection(t, c)
 	calls := 0
 	c.OnEvent(func(engine.Event) bool { calls++; return true })
 	conv := directRCS()
@@ -443,11 +439,7 @@ func TestDeliverRefusesOnTaintedConnection(t *testing.T) {
 
 func TestEditDetectionAcrossDeliveries(t *testing.T) {
 	c, _ := storedClient(t, newFakeGoogle())
-	cli, gate := c.newLibgm(pairedAuth())
-	cn := &connection{epoch: 1, cli: cli, gate: gate, ready: make(chan error, 1)}
-	c.mu.Lock()
-	c.conn = cn
-	c.mu.Unlock()
+	cn, gate := testConnection(t, c)
 	var got []engine.Event
 	refuse := false
 	c.OnEvent(func(ev engine.Event) bool {
@@ -505,5 +497,64 @@ func TestBoundedMap(t *testing.T) {
 	m.reset()
 	if m.len() != 0 {
 		t.Fatal("reset kept entries")
+	}
+}
+
+func testConnection(t *testing.T, c *Client) (*connection, *ackGate) {
+	t.Helper()
+	poll := newPoller(false)
+	cli, gate := c.newLibgmPoller(pairedAuth(), poll)
+	cn := &connection{epoch: 1, cli: cli, gate: gate, poll: poll, ready: make(chan error, 1)}
+	c.mu.Lock()
+	c.conn = cn
+	c.mu.Unlock()
+	return cn, gate
+}
+
+func TestDeletionsDuringADatabaseSyncAreIgnored(t *testing.T) {
+	c, _ := storedClient(t, newFakeGoogle())
+	cn, _ := testConnection(t, c)
+	var got []engine.Event
+	c.OnEvent(func(ev engine.Event) bool {
+		if engine.IsData(ev) {
+			got = append(got, ev)
+		}
+		return true
+	})
+	msg := func(id string, st gmproto.MessageStatusType) *libgm.WrappedMessage {
+		return &libgm.WrappedMessage{Message: &gmproto.Message{MessageID: id, ConversationID: "11", ParticipantID: "5", MessageStatus: status(st), MessageInfo: []*gmproto.MessageInfo{text("x")}}}
+	}
+	alert := func(a gmproto.AlertType) *gmproto.UserAlertEvent { return &gmproto.UserAlertEvent{AlertType: a} }
+	c.dispatch(cn, directRCS())
+	c.dispatch(cn, msg("m1", gmproto.MessageStatusType_INCOMING_COMPLETE))
+	c.dispatch(cn, msg("m2", gmproto.MessageStatusType_INCOMING_COMPLETE))
+	got = nil
+	c.dispatch(cn, alert(gmproto.AlertType_MOBILE_DATABASE_SYNC_STARTED))
+	c.dispatch(cn, msg("m1", gmproto.MessageStatusType_MESSAGE_DELETED))
+	c.dispatch(cn, msg("m3", gmproto.MessageStatusType_INCOMING_COMPLETE))
+	if len(got) != 1 {
+		t.Fatalf("during a database sync: %+v, want only the new message", got)
+	}
+	if _, ok := got[0].(engine.Message); !ok {
+		t.Fatalf("during a database sync: %+v", got[0])
+	}
+	c.dispatch(cn, alert(gmproto.AlertType_MOBILE_DATABASE_SYNC_COMPLETE))
+	c.dispatch(cn, msg("m2", gmproto.MessageStatusType_MESSAGE_DELETED))
+	if r, ok := got[len(got)-1].(engine.Revoke); !ok || r.ID != "m2" {
+		t.Fatalf("after the sync: %+v, want a revocation of m2", got[len(got)-1])
+	}
+	c.dispatch(cn, alert(gmproto.AlertType_MOBILE_DATABASE_SYNC_STARTED))
+	c.mu.Lock()
+	c.dbSync = time.Now().Add(-DatabaseSyncLimit)
+	c.mu.Unlock()
+	before := len(got)
+	c.dispatch(cn, msg("m3", gmproto.MessageStatusType_MESSAGE_DELETED))
+	if len(got) != before+1 {
+		t.Fatal("a sync that never completed kept suppressing deletions past its limit")
+	}
+	c.dispatch(cn, alert(gmproto.AlertType_MOBILE_DATABASE_SYNC_STARTED))
+	c.Wipe()
+	if c.syncingDatabase() {
+		t.Fatal("a wipe kept the database sync flag")
 	}
 }
