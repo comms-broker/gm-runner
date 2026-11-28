@@ -9,7 +9,9 @@ Status: accepted
 30 s), `StartGaiaPairing` and `FinishGaiaPairing` (Google-account pairing), `Unpair`
 (Google-account sessions) and `UnpairBugle` (QR sessions; libgm's `Unpair` sends the Gaia
 unpair for them because `HasCookies` is true for non-Google sessions), `GetConversation`
-(only on a send to a conversation not seen yet, to get the outgoing participant and SIM),
+(on a send to a conversation not seen yet, to get the outgoing participant and SIM, and
+after a connection opens for each conversation whose metadata was refused earlier, see
+ADR 0002; both run off the reader goroutine),
 `SendMessage` (text only) and `DownloadMedia` (only on an explicit `FetchMedia`). The
 adapter never marks read, types, reacts, deletes, edits conversations or settings, uploads,
 creates conversations, lists conversations or messages, or fetches avatars, thumbnails or

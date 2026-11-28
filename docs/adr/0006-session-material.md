@@ -11,6 +11,8 @@ Status: accepted
   number, logout and wipe; the caller then reads `Session()` and stores it, or deletes the
   stored row when it returns nil. libgm mutates `AuthData` from its own goroutines without
   a lock, so `Session()` should be called in reaction to `SessionChanged`, as the bridge does.
+- The scripted fake's session is `{"v":1,"fake":true,"account":<E.164>,"numbers":[...]}`;
+  a fake constructed with it comes up paired with the same account.
 - Chat ids are `gm:` + the Google Messages conversation id (printable ASCII, at most 128
   bytes). Participant ids are `gm:` + E.164 with `+` when the address is an international
   number, otherwise `gm:` + the address lowercased with whitespace removed (digits only for
