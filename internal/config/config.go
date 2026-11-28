@@ -256,6 +256,18 @@ func (p *parser) pattern(name string, re *regexp.Regexp, maxLen int, want string
 	if !ok {
 		return ""
 	}
+	return p.matching(name, v, re, maxLen, want)
+}
+
+func (p *parser) optionalPattern(name string, re *regexp.Regexp, maxLen int, want string) string {
+	v, ok := p.value(name)
+	if !ok {
+		return ""
+	}
+	return p.matching(name, v, re, maxLen, want)
+}
+
+func (p *parser) matching(name, v string, re *regexp.Regexp, maxLen int, want string) string {
 	if !re.MatchString(v) || len(v) > maxLen {
 		p.fail(name, "must be %s", want)
 		return ""
@@ -445,7 +457,7 @@ func FromEnv(lookup func(string) (string, bool)) (Config, error) {
 	c.eventBus = p.pattern(varEventBus, busRe, 1600, "an EventBridge bus name or ARN")
 	c.kmsKeyID = p.pattern(varKMSKeyID, keyRe, 2048, "a KMS key id, key ARN or alias")
 	c.fakeScript, c.fakeScriptInline = p.fakeScript(c.engine)
-	c.awsRegion = p.pattern(varRegion, regionRe, 32, "an AWS region name such as eu-west-1")
+	c.awsRegion = p.optionalPattern(varRegion, regionRe, 32, "an AWS region name such as eu-west-1")
 	c.awsEndpointURL = p.endpoint(varEndpointURL)
 	c.otlpEndpoint = p.endpoint(varOTLPEndpoint)
 	c.logLevel = p.logLevel()

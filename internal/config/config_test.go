@@ -119,6 +119,17 @@ func TestEveryValueIsRead(t *testing.T) {
 	}
 }
 
+func TestRegionMayComeFromTheSDK(t *testing.T) {
+	env := validEnv()
+	delete(env, "AWS_REGION")
+	if c := parse(t, env); c.AWSRegion() != "" {
+		t.Fatalf("AWSRegion = %q without AWS_REGION", c.AWSRegion())
+	}
+	if c := parse(t, with(map[string]string{"AWS_REGION": ""})); c.AWSRegion() != "" {
+		t.Fatalf("AWSRegion = %q with an empty AWS_REGION", c.AWSRegion())
+	}
+}
+
 func TestFakeScriptForms(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -250,8 +261,9 @@ func TestMissingRequiredVariables(t *testing.T) {
 			required = append(required, v.Name)
 		}
 	}
-	if len(required) != 10 {
-		t.Fatalf("required variables: %v", required)
+	want := []string{"CB_TENANT_ID", "CB_ACCOUNT_ID", "CB_CHANNEL", "CB_ENGINE", "CB_EXPECTED_NUMBER", "CB_RUNNER_TOKEN", "CB_DATABASE_URL", "CB_EVENT_BUS", "CB_KMS_KEY_ID"}
+	if !slices.Equal(required, want) {
+		t.Fatalf("required variables: %v, want %v", required, want)
 	}
 	for _, name := range required {
 		env := validEnv()

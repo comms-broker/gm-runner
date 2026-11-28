@@ -49,7 +49,7 @@ var variables = []Variable{
 	{Name: varEventBus, Required: true, Meaning: "EventBridge bus name or ARN"},
 	{Name: varKMSKeyID, Required: true, Meaning: "KMS key id, key ARN or alias that wraps the account key"},
 	{Name: varFakeScript, Default: "the built-in script", Meaning: "only with CB_ENGINE=fake: a file path, or inline JSON when the trimmed value starts with {"},
-	{Name: varRegion, Required: true, Meaning: "AWS region of EventBridge and KMS"},
+	{Name: varRegion, Default: "the AWS SDK default (AWS_DEFAULT_REGION or the shared config profile)", Meaning: "AWS region of EventBridge and KMS"},
 	{Name: varEndpointURL, Default: "the AWS endpoints", Meaning: "http(s) URL that replaces the AWS endpoints of EventBridge and KMS, without credentials"},
 	{Name: varOTLPEndpoint, Default: "trace export off", Meaning: "http(s) URL of the OTLP trace collector, without credentials"},
 	{Name: varLogLevel, Default: "info", Meaning: "log level: debug, info, warn or error"},
