@@ -114,8 +114,19 @@ func (e *env) spawn(t *testing.T) *child {
 	})
 	deadline := time.Now().Add(60 * time.Second)
 	for len(c.ports) < 2 {
-		for _, m := range portRe.FindAllStringSubmatch(c.out.String(), -1) {
-			c.ports[m[1]] = m[2]
+		for _, line := range strings.Split(c.out.String(), "\n") {
+			if !strings.Contains(line, `"event":"listening"`) {
+				continue
+			}
+			for _, m := range portRe.FindAllStringSubmatch(line, -1) {
+				c.ports[m[1]] = m[2]
+			}
+		}
+		select {
+		case err := <-c.exited:
+			c.exited <- err
+			t.Fatalf("the child exited before listening: %v\n%s", err, c.out.String())
+		default:
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("the child did not listen:\n%s", c.out.String())
