@@ -437,6 +437,32 @@ func TestRefusals(t *testing.T) {
 	}
 }
 
+func TestEndOfTheBaseContextStopsTheWriteInFlight(t *testing.T) {
+	r := newRig(t, time.Hour)
+	base, cancel := context.WithCancel(context.Background())
+	w, err := inbox.New(inbox.Options{Sealer: r.sealer, Appender: r.appender, Links: links.New(r.store), Metrics: r.metrics, Clock: r.clock, Timeout: time.Hour, Context: base})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.appender.block, r.appender.entered = true, make(chan struct{}, 1)
+	done := make(chan bool, 1)
+	go func() { done <- w.Handle(message(t, "1", 0)) }()
+	<-r.appender.entered
+	cancel()
+	select {
+	case ok := <-done:
+		if ok {
+			t.Fatal("accepted")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the write did not stop with the base context")
+	}
+	r.metrics.assert(t, map[string]int{inbox.ReasonStoreError: 1}, map[string]int{})
+	if w.Handle(message(t, "2", 0)) {
+		t.Fatal("accepted after the base context ended")
+	}
+}
+
 func TestSealFailureWritesNothingOfTheEvent(t *testing.T) {
 	r := newRig(t, time.Second)
 	r.sealer.err = errors.New("no key")

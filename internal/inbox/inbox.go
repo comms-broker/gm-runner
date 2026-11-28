@@ -56,6 +56,7 @@ type Options struct {
 	Metrics  Metrics
 	Clock    engine.Clock
 	Timeout  time.Duration
+	Context  context.Context
 }
 
 type Writer struct {
@@ -65,6 +66,7 @@ type Writer struct {
 	metrics  Metrics
 	clock    engine.Clock
 	timeout  time.Duration
+	base     context.Context
 	turn     chan struct{}
 	partial  *lru[digest, int]
 	edits    *lru[string, revision]
@@ -94,6 +96,9 @@ func New(o Options) (*Writer, error) {
 	if o.Clock == nil {
 		o.Clock = engine.SystemClock()
 	}
+	if o.Context == nil {
+		o.Context = context.Background()
+	}
 	return &Writer{
 		sealer:   o.Sealer,
 		appender: o.Appender,
@@ -101,6 +106,7 @@ func New(o Options) (*Writer, error) {
 		metrics:  o.Metrics,
 		clock:    o.Clock,
 		timeout:  o.Timeout,
+		base:     o.Context,
 		turn:     make(chan struct{}, 1),
 		partial:  newLRU[digest, int](MaxPartial),
 		edits:    newLRU[string, revision](MaxEdits),
@@ -112,7 +118,7 @@ func (w *Writer) Handle(ev engine.Event) bool {
 	if !engine.IsData(ev) {
 		return true
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), w.timeout)
+	ctx, cancel := context.WithTimeout(w.base, w.timeout)
 	defer cancel()
 	select {
 	case w.turn <- struct{}{}:
