@@ -10,7 +10,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -75,9 +74,25 @@ func Main(m *testing.M) {
 	os.Exit(code)
 }
 
-func FixturePath() string {
-	_, file, _, _ := runtime.Caller(0)
-	return filepath.Join(filepath.Dir(file), "..", "..", "proto", "sql", "runner_fixture.sql")
+func FixturePath() (string, error) {
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	return fixturePathFrom(wd)
+}
+
+func fixturePathFrom(dir string) (string, error) {
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return filepath.Join(dir, "proto", "sql", "runner_fixture.sql"), nil
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", errors.New("no go.mod above the working directory")
+		}
+		dir = parent
+	}
 }
 
 func get(t testing.TB) *cluster {
@@ -140,7 +155,11 @@ func createSchema(ctx context.Context, superDSN, migrationsDir string) error {
 			return err
 		}
 	} else {
-		fixture, err := os.ReadFile(FixturePath())
+		path, err := FixturePath()
+		if err != nil {
+			return fmt.Errorf("schema fixture: %w", err)
+		}
+		fixture, err := os.ReadFile(filepath.Clean(path))
 		if err != nil {
 			return fmt.Errorf("schema fixture: %w", err)
 		}

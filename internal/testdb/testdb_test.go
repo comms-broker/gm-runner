@@ -78,7 +78,11 @@ func TestMigrationsMode(t *testing.T) {
 	dsn := newDatabase(t, c)
 
 	dir := t.TempDir()
-	fixture, err := os.ReadFile(FixturePath())
+	path, err := FixturePath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,6 +221,36 @@ func TestServerHasRoomForParallelTests(t *testing.T) {
 	}
 	if failed != nil {
 		t.Fatalf("%d concurrent connections: %v", conns, failed)
+	}
+}
+
+func TestFixturePathWalksUpToTheModuleRoot(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	deep := filepath.Join(root, "internal", "x", "y")
+	if err := os.MkdirAll(deep, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "proto", "sql"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{"go.mod": "module example.test\n", "proto/sql/runner_fixture.sql": "SELECT 1;\n"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := fixturePathFrom(deep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(root, "proto", "sql", "runner_fixture.sql"); got != want {
+		t.Fatalf("fixture path %q, want %q", got, want)
+	}
+	if _, err := fixturePathFrom(filepath.Join(string(filepath.Separator), "nonexistent-cb-test-dir")); err == nil {
+		t.Fatal("a directory outside any module must be an error")
+	}
+	if _, err := FixturePath(); err != nil {
+		t.Fatal(err)
 	}
 }
 
