@@ -518,7 +518,11 @@ func TestDeletionsDuringADatabaseSyncAreIgnored(t *testing.T) {
 	c, _ := storedClient(t, newFakeGoogle())
 	cn, _ := testConnection(t, c)
 	var got []engine.Event
+	drops := map[engine.DropReason]int{}
 	c.OnEvent(func(ev engine.Event) bool {
+		if d, ok := ev.(engine.Dropped); ok {
+			drops[d.Reason]++
+		}
 		if engine.IsData(ev) {
 			got = append(got, ev)
 		}
@@ -540,6 +544,14 @@ func TestDeletionsDuringADatabaseSyncAreIgnored(t *testing.T) {
 	}
 	if _, ok := got[0].(engine.Message); !ok {
 		t.Fatalf("during a database sync: %+v", got[0])
+	}
+	if drops[engine.DropResync] != 1 {
+		t.Fatalf("drops = %v, want one resync drop", drops)
+	}
+	c.dispatch(cn, msg("m4", gmproto.MessageStatusType_TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT))
+	c.dispatch(cn, &libgm.WrappedMessage{Message: &gmproto.Message{ConversationID: "11", MessageStatus: status(gmproto.MessageStatusType_INCOMING_COMPLETE)}})
+	if drops[engine.DropStatus] != 1 || drops[engine.DropInvalid] != 1 {
+		t.Fatalf("drops = %v, want one status and one invalid drop", drops)
 	}
 	c.dispatch(cn, alert(gmproto.AlertType_MOBILE_DATABASE_SYNC_COMPLETE))
 	c.dispatch(cn, msg("m2", gmproto.MessageStatusType_MESSAGE_DELETED))

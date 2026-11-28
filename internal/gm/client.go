@@ -344,6 +344,7 @@ func (c *Client) onConversation(cn *connection, conv *gmproto.Conversation) {
 	ev, ok := convertConversation(conv)
 	switch {
 	case !ok:
+		c.emit(engine.Dropped{Reason: engine.DropInvalid})
 	case c.deliver(cn, ev):
 		c.stale.delete(conv.GetConversationID())
 	default:
@@ -367,12 +368,19 @@ func (c *Client) syncingDatabase() bool {
 }
 
 func (c *Client) onMessage(cn *connection, m *libgm.WrappedMessage) {
-	if m.GetMessageStatus().GetStatus() == gmproto.MessageStatusType_MESSAGE_DELETED && c.syncingDatabase() {
+	status := m.GetMessageStatus().GetStatus()
+	if status == gmproto.MessageStatusType_MESSAGE_DELETED && c.syncingDatabase() {
+		c.emit(engine.Dropped{Reason: engine.DropResync})
+		return
+	}
+	if classify(status) == classSkip {
+		c.emit(engine.Dropped{Reason: engine.DropStatus})
 		return
 	}
 	conv, _ := c.convs.get(m.GetConversationID())
 	chat, err := engine.NewChatID(m.GetConversationID())
-	if err != nil {
+	if err != nil || m.GetMessageID() == "" {
+		c.emit(engine.Dropped{Reason: engine.DropInvalid})
 		return
 	}
 	key := messageKey(chat, m.GetMessageID())
