@@ -19,8 +19,10 @@ and Google-account pairing yields an account e-mail and a phone id.
   in which every SIM card yielded a number. A conversation reveals one SIM at a time, so
   its numbers are never complete.
 - The session is verified as soon as any event, the pairing result or the stored numbers
-  include the expected number. It checks after pairing, before every dial with a stored
-  session, and whenever new numbers arrive. Until the check passes the state stays
+  include the expected number. It checks at start (so a stored session that is not dialed,
+  as in `disconnected(restart_budget)`, still reports its identity), after pairing, before
+  every dial with a stored session, and whenever new numbers arrive. `Status.Identity` is
+  the expected number once the session is verified and empty otherwise. Until the check passes the state stays
   `connecting`, sends are refused and every data event is refused (so it is not
   acknowledged; see ADR 0002 for what is redelivered).
 - A set of numbers without the expected one rejects the session only when it is complete

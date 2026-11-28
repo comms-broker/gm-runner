@@ -96,6 +96,9 @@ func (e *Engine) begin(base context.Context, stopBase context.CancelFunc, unsub 
 	}
 	s.base, s.stopBase, s.unsub = base, stopBase, unsub
 	paired := e.clientPaired()
+	if paired && slices.Contains(e.clientNumbers(), e.owner) {
+		e.verifyOwner()
+	}
 	switch {
 	case recentStarts > MaxRecentStarts:
 		s.budget = true

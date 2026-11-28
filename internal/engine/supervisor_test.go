@@ -105,6 +105,9 @@ func TestRestartBudget(t *testing.T) {
 		h := newHarness(t, newMock(true, owner))
 		h.start(engine.MaxRecentStarts + 1)
 		h.wait(engine.StateDisconnected, engine.ReasonRestartBudget, true)
+		if st := h.e.Status(); st.Identity != owner {
+			t.Fatalf("identity of a stored session with the owner's number = %q", st.Identity)
+		}
 		h.c.noConnect(t)
 		h.clock.Advance(time.Hour)
 		h.c.noConnect(t)
@@ -135,6 +138,9 @@ func TestRestartBudget(t *testing.T) {
 		h := newHarness(t, newMock(true, other))
 		h.start(engine.MaxRecentStarts + 10)
 		h.wait(engine.StateDisconnected, engine.ReasonRestartBudget, true)
+		if st := h.e.Status(); st.Identity != "" {
+			t.Fatalf("an unverified stored session reported identity %q", st.Identity)
+		}
 		h.c.noConnect(t)
 		if _, _, logouts := h.c.counts(); logouts != 0 {
 			t.Fatalf("logouts = %d, want 0", logouts)
