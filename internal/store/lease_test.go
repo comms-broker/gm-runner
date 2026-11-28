@@ -306,3 +306,52 @@ func TestAppendInboxClassifiesErrors(t *testing.T) {
 		t.Fatalf("cancelled: %v", err)
 	}
 }
+
+func TestAppendInboxTreatsRefusedConnectionsAsTransient(t *testing.T) {
+	t.Parallel()
+	acc := testdb.NewAccount(t)
+	f := newFixture(t, acc, sharedKey)
+	ctx := ctxT(t)
+	if err := f.store.AppendInbox(ctx, f.sealEvent(t, "first")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acc.Superuser.Exec(ctx, fmt.Sprintf("ALTER ROLE %q CONNECTION LIMIT 0", acc.Role)); err != nil {
+		t.Fatal(err)
+	}
+	terminateInbox(t, acc, store.InboxPID(f.store))
+	err := f.store.AppendInbox(ctx, f.sealEvent(t, "refused"))
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "53300" || !store.Transient(err) {
+		t.Fatalf("connection refused for too many connections: %v", err)
+	}
+	if _, err := acc.Superuser.Exec(ctx, fmt.Sprintf("ALTER ROLE %q CONNECTION LIMIT %d", acc.Role, testdb.RoleConnLimit)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.AppendInbox(ctx, f.sealEvent(t, "after")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConnectFailuresAreTransientUnlessPermanent(t *testing.T) {
+	ctx := context.Background()
+	for _, code := range []string{"57P03", "53300", "57P01", "08006", "53100", "XX000"} {
+		err := fmt.Errorf("connect: %w", &pgconn.PgError{Severity: "FATAL", Code: code})
+		if !store.Transient(store.ClassifyConnect(ctx, err)) {
+			t.Errorf("connect failure %s is not transient", code)
+		}
+	}
+	for _, code := range []string{"28000", "28P01", "3D000", "42501"} {
+		err := fmt.Errorf("connect: %w", &pgconn.PgError{Severity: "FATAL", Code: code})
+		if store.Transient(store.ClassifyConnect(ctx, err)) {
+			t.Errorf("connect failure %s is transient", code)
+		}
+	}
+	if !store.Transient(store.ClassifyConnect(ctx, io.ErrUnexpectedEOF)) {
+		t.Error("a dial failure is not transient")
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if store.Transient(store.ClassifyConnect(cancelled, context.Canceled)) {
+		t.Error("a cancelled connect is transient")
+	}
+}

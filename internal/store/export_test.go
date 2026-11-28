@@ -1,5 +1,7 @@
 package store
 
+import "context"
+
 func InboxWaiting(s *Store) int {
 	s.inbox.lock.mu.Lock()
 	defer s.inbox.lock.mu.Unlock()
@@ -39,4 +41,8 @@ func AuxPID(s *Store) uint32 {
 		return 0
 	}
 	return s.aux.conn.PgConn().PID()
+}
+
+func ClassifyConnect(ctx context.Context, err error) error {
+	return classifyConnect(ctx, err)
 }

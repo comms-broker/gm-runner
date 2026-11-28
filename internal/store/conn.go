@@ -29,7 +29,7 @@ func (d *dedicated) do(ctx context.Context, closed func() bool, fn func(*pgx.Con
 	for attempt := 0; ; attempt++ {
 		conn, dialed, err := d.connect(ctx)
 		if err != nil {
-			return classify(ctx, err, true)
+			return classifyConnect(ctx, err)
 		}
 		err = fn(conn)
 		if err == nil {
@@ -180,4 +180,19 @@ func (f *fifo) handOff() {
 	f.waiters[0] = nil
 	f.waiters = f.waiters[1:]
 	close(next)
+}
+
+func classifyConnect(ctx context.Context, err error) error {
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && permanentConnectCode(pgErr.Code) {
+		return err
+	}
+	return errors.Join(ErrRetryable, err)
+}
+
+func permanentConnectCode(code string) bool {
+	return strings.HasPrefix(code, "28") || code == "3D000" || code == "42501"
 }
