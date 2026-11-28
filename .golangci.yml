@@ -96,6 +96,17 @@ linters:
           - errcheck
           - bodyclose
           - noctx
+      - path: ^conformance/suite/
+        linters:
+          - gosec
+        text: "^G(101|204|304|306|404|703):"
+      - path: ^conformance/suite/
+        linters:
+          - revive
+        text: "^(package-comments|context-as-argument):"
+      - path: ^conformance/suite/
+        linters:
+          - unparam
 
 formatters:
   enable:
