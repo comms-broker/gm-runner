@@ -305,7 +305,7 @@ func TestFetchMediaCutsPastTheLimit(t *testing.T) {
 	h := newHarness(t, func(o *rpc.Options) { o.MediaMaxBytes = 300 << 10 })
 	body := newBody(endless{})
 	h.eng.fetch = func(context.Context, engine.Media, engine.MediaLimits) (io.ReadCloser, error) { return body, nil }
-	req := mediaRequest(t, 100<<10)
+	req := mediaRequest(t, 0)
 	req.MaxBytes = 150 << 10
 	stream, err := h.client.FetchMedia(testCtx(t), req)
 	if err != nil {
@@ -376,5 +376,65 @@ func TestFetchMediaPanicIsInternal(t *testing.T) {
 	r := fetchAll(stream)
 	if st, _ := status.FromError(r.err); st.Code() != codes.Internal || st.Message() != "internal error" {
 		t.Fatalf("err = %v", r.err)
+	}
+}
+
+type wrappedEOF struct{}
+
+func (wrappedEOF) Error() string { return "failed to read chunk #2: EOF" }
+func (wrappedEOF) Unwrap() error { return io.EOF }
+
+func TestFetchMediaRefusesABodyThatDoesNotMatchTheDescriptor(t *testing.T) {
+	cases := []struct {
+		name string
+		body io.Reader
+		code codes.Code
+	}{
+		{"short with a clean end", bytes.NewReader([]byte("0123456789")), codes.DataLoss},
+		{"long", bytes.NewReader(bytes.Repeat([]byte("x"), 21)), codes.DataLoss},
+		{"endless", endless{}, codes.DataLoss},
+		{"wrapped EOF", &failing{data: []byte("0123456789"), err: wrappedEOF{}}, codes.Unavailable},
+		{"unexpected EOF", &failing{data: []byte("0123456789"), err: io.ErrUnexpectedEOF}, codes.Unavailable},
+		{"unexpected EOF before any byte", &failing{err: io.ErrUnexpectedEOF}, codes.Unavailable},
+	}
+	h := newHarness(t, nil)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := newBody(tc.body)
+			h.eng.mu.Lock()
+			h.eng.fetch = func(context.Context, engine.Media, engine.MediaLimits) (io.ReadCloser, error) { return body, nil }
+			h.eng.mu.Unlock()
+			stream, err := h.client.FetchMedia(testCtx(t), mediaRequest(t, 20))
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := fetchAll(stream)
+			if status.Code(r.err) != tc.code || r.trailer != nil {
+				t.Fatalf("result = %+v", r)
+			}
+			total := 0
+			for _, c := range r.chunks {
+				total += len(c)
+			}
+			if total > 20 {
+				t.Fatalf("streamed %d bytes for a 20-byte descriptor", total)
+			}
+			eventually(t, "the body to be closed", body.closed.Load)
+		})
+	}
+}
+
+func TestFetchMediaUnknownSizeStreamsToTheEnd(t *testing.T) {
+	h := newHarness(t, nil)
+	body := newBody(bytes.NewReader([]byte("0123456789")))
+	h.eng.fetch = func(context.Context, engine.Media, engine.MediaLimits) (io.ReadCloser, error) { return body, nil }
+	stream, err := h.client.FetchMedia(testCtx(t), mediaRequest(t, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := fetchAll(stream)
+	sum := sha256.Sum256([]byte("0123456789"))
+	if r.err != nil || r.header.GetSize() != 0 || !bytes.Equal(r.trailer.GetSha256(), sum[:]) {
+		t.Fatalf("result = %+v", r)
 	}
 }

@@ -18,7 +18,10 @@ import (
 
 const MediaChunkBytes = 64 << 10
 
-var errMediaTooLarge = status.Error(codes.ResourceExhausted, "the attachment exceeds the size limit")
+var (
+	errMediaTooLarge = status.Error(codes.ResourceExhausted, "the attachment exceeds the size limit")
+	errMediaMismatch = status.Error(codes.DataLoss, "the attachment does not match its descriptor")
+)
 
 func kindMatches(want runnerv1.MediaKind, got engine.MediaKind) bool {
 	switch want {
@@ -78,11 +81,14 @@ func (s *service) streamMedia(stream grpc.ServerStreamingServer[runnerv1.FetchMe
 	var total int64
 	for {
 		buf := make([]byte, MediaChunkBytes)
-		n, rerr := io.ReadFull(body, buf)
+		n, rerr := fill(body, buf)
 		if n > 0 {
 			total += int64(n)
-			if total > limit {
+			switch {
+			case total > limit:
 				return errMediaTooLarge
+			case m.Size() > 0 && total > m.Size():
+				return errMediaMismatch
 			}
 			sum.Write(buf[:n])
 			if err := stream.Send(&runnerv1.FetchMediaResponse{Part: &runnerv1.FetchMediaResponse_Chunk{Chunk: buf[:n]}}); err != nil {
@@ -90,17 +96,31 @@ func (s *service) streamMedia(stream grpc.ServerStreamingServer[runnerv1.FetchMe
 			}
 		}
 		switch {
-		case rerr == nil:
-			continue
-		case errors.Is(rerr, io.EOF), errors.Is(rerr, io.ErrUnexpectedEOF):
+		case rerr == io.EOF: //nolint:errorlint // only an unwrapped io.EOF ends a body; wrapped ones are truncations
+			if m.Size() > 0 && total != m.Size() {
+				return errMediaMismatch
+			}
 			trailer := &runnerv1.FetchMediaTrailer{Sha256: sum.Sum(nil)}
 			if err := stream.Send(&runnerv1.FetchMediaResponse{Part: &runnerv1.FetchMediaResponse_Trailer{Trailer: trailer}}); err != nil {
 				return streamError(ctx, err)
 			}
 			return nil
+		case rerr != nil:
+			return s.mediaError(ctx, rerr)
 		}
-		return s.mediaError(ctx, rerr)
 	}
+}
+
+func fill(r io.Reader, buf []byte) (int, error) {
+	n := 0
+	for n < len(buf) {
+		m, err := r.Read(buf[n:])
+		n += m
+		if err != nil {
+			return n, err
+		}
+	}
+	return n, nil
 }
 
 func streamError(ctx context.Context, err error) error {
@@ -133,6 +153,8 @@ func (s *service) mediaError(ctx context.Context, err error) error {
 		return status.Error(codes.DeadlineExceeded, "the attachment download exceeded its deadline")
 	case errors.Is(err, engine.ErrStopped):
 		return status.Error(codes.Unavailable, "the engine is not running")
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return status.Error(codes.Unavailable, "the attachment download broke")
 	}
 	return status.Error(codes.Internal, "the attachment download failed")
 }
