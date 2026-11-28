@@ -28,7 +28,7 @@ const (
 	maxBodyBytes = 2 << 20
 	maxEntries   = 10
 	maxPlaintext = 4096
-	handleBytes  = 24
+	handleBytes  = 184
 )
 
 type Entry struct {

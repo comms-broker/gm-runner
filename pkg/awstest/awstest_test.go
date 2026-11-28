@@ -141,6 +141,9 @@ func TestKMSProtocol(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(plain) < 32 || len(plain) > 4096 {
+		t.Fatalf("a ciphertext of %d bytes does not fit accounts.wrapped_key (32 to 4096 bytes)", len(plain))
+	}
 	if code, out := post(t, s, dec, `{"KeyId":"key-a","CiphertextBlob":"`+base64.StdEncoding.EncodeToString(plain)+`"}`); code != http.StatusOK || out["Plaintext"] != base64.StdEncoding.EncodeToString([]byte("secret")) {
 		t.Fatalf("direct encrypt without context: %d %v", code, out)
 	}
