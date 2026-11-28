@@ -52,6 +52,18 @@ func TestWithoutSessionNoConnectionIsMade(t *testing.T) {
 	h.c.noConnect(t)
 }
 
+func TestStartNotifiesTheStateOnceWhenItDoesNotChange(t *testing.T) {
+	h := newHarness(t, newMock(false))
+	h.start(0)
+	h.wait(engine.StateUnpaired, "", false)
+	enginetest.Eventually(t, func() bool { return len(h.notes.States()) == 1 }, "one state notification")
+	h.clock.Advance(time.Minute)
+	time.Sleep(20 * time.Millisecond)
+	if states := h.notes.States(); len(states) != 1 || states[0].State != engine.StateUnpaired || states[0].Paired {
+		t.Fatalf("state notifications = %+v", states)
+	}
+}
+
 func TestStartIsOnce(t *testing.T) {
 	h := newHarness(t, newMock(false))
 	h.start(0)
@@ -267,7 +279,18 @@ func TestPairingTimeoutAndLateCompletion(t *testing.T) {
 
 func assertLateCompletionNotes(t *testing.T, h *harness, reason engine.RejectReason) {
 	t.Helper()
-	h.notes.WaitFor(t, enginetest.Note{Kind: "state", Status: engine.Status{State: engine.StateUnpaired}})
+	enginetest.Eventually(t, func() bool {
+		loggedOut := false
+		for _, n := range h.notes.Find("state") {
+			switch {
+			case n.Status.State == engine.StateDisconnected && n.Status.Reason == engine.ReasonLoggedOut:
+				loggedOut = true
+			case loggedOut && n.Status.State == engine.StateUnpaired:
+				return true
+			}
+		}
+		return false
+	}, "unpaired after the late session was logged out")
 	if got := h.notes.Find("rejected"); len(got) != 1 || got[0].Reason != reason {
 		t.Fatalf("rejections for one attempt = %+v, want one %q", got, reason)
 	}

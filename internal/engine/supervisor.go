@@ -99,6 +99,7 @@ func (e *Engine) begin(base context.Context, stopBase context.CancelFunc, unsub 
 	if paired && slices.Contains(e.clientNumbers(), e.owner) {
 		e.verifyOwner()
 	}
+	before := [2]string{string(s.state), string(s.reason)}
 	switch {
 	case recentStarts > MaxRecentStarts:
 		s.budget = true
@@ -107,6 +108,10 @@ func (e *Engine) begin(base context.Context, stopBase context.CancelFunc, unsub 
 		e.setState(StateUnpaired, ReasonNone)
 	default:
 		e.dial()
+	}
+	if before == [2]string{string(s.state), string(s.reason)} {
+		st := e.publish0()
+		e.note(func(n Notifier) { n.StateChanged(st) })
 	}
 	return true
 }
