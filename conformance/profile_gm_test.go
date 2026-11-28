@@ -10,11 +10,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/comms-broker/gm-runner/conformance/suite"
@@ -63,7 +65,7 @@ func TestConformance(t *testing.T) {
 		Engine:                "fake",
 		License:               "AGPL-3.0-or-later",
 		SourceURL:             "https://github.com/comms-broker/gm-runner",
-		Capabilities:          suite.Capabilities{History: false, PhoneUnreachable: true},
+		Capabilities:          suite.Capabilities{History: false, PhoneUnreachable: true, QRRefresh: true, ReconnectsAfterRefusal: true},
 		SendChat:              chatID(gmSendChat),
 		Self:                  participant("+" + gmOwner),
 		StopReasons: []runnerv1.DisconnectReason{
@@ -72,9 +74,27 @@ func TestConformance(t *testing.T) {
 			runnerv1.DisconnectReason_DISCONNECT_REASON_CONNECT_FAILURE,
 			runnerv1.DisconnectReason_DISCONNECT_REASON_OUTDATED,
 		},
-		Sensitive: []string{gmSendTo, strings.TrimPrefix(gmSendTo, "+"), gmSendChat, gmWrong},
-		Script:    gmScript,
+		OtherPairMethods: []suite.PairVariant{{
+			Method:  runnerv1.PairMethod_PAIR_METHOD_GOOGLE_ACCOUNT,
+			Cookies: map[string]string{"SAPISID": "conformance-sapisid-value", "SID": "conformance-sid-value"},
+		}},
+		Sensitive:    []string{gmSendTo, strings.TrimPrefix(gmSendTo, "+"), gmSendChat, gmWrong},
+		Script:       gmScript,
+		SameEnvelope: sameEnvelope,
 	})
+}
+
+var editRevision = regexp.MustCompile(`^~[0-9a-z]+$`)
+
+func sameEnvelope(got, want *runnerv1.InboxEnvelope) bool {
+	g, w := got.GetMessage(), want.GetMessage()
+	if g.GetKind() == runnerv1.MessageKind_MESSAGE_KIND_EDIT && w.GetKind() == runnerv1.MessageKind_MESSAGE_KIND_EDIT {
+		if rest, ok := strings.CutPrefix(g.GetId(), w.GetId()); ok && editRevision.MatchString(rest) {
+			got = proto.Clone(got).(*runnerv1.InboxEnvelope)
+			got.GetMessage().Id = w.GetId()
+		}
+	}
+	return proto.Equal(got, want)
 }
 
 func chatID(conversation string) string { return engine.IDPrefix + conversation }
@@ -234,7 +254,9 @@ func gmScript(p suite.Plan) suite.Scenario {
 	}
 	if p.Pair.Delay > 0 {
 		script["pair"] = map[string]any{"outcome": "success", "delay_ms": ms(p.Pair.Delay)}
-		script["qr_refreshes"] = 2
+	}
+	if p.Pair.Refreshes > 0 {
+		script["qr_refreshes"] = p.Pair.Refreshes
 	}
 	if p.ConnectFailures > 0 {
 		script["connect_failures"] = p.ConnectFailures
