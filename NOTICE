@@ -44,6 +44,10 @@ further changes are listed per file.
       from internal/metrics/metrics.go; the CloudWatch EMF reader is removed.
   internal/metrics/metrics_test.go
       from internal/metrics/metrics_test.go; metric names renamed.
+  internal/engine/clock.go
+      from internal/engine/clock.go; the Clock interface and the
+      context-aware wait (renamed sleep) are kept, the system clock and the
+      reconnect jitter are added.
   internal/buildinfo/buildinfo.go
       from internal/buildinfo/buildinfo.go; the dev/release flavour is
       removed and the protocol library version and the source URL are added.

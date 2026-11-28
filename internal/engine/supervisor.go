@@ -133,7 +133,6 @@ func (e *Engine) shutdown() {
 	e.setState(StateDisconnected, ReasonShutdown)
 }
 
-
 func (e *Engine) setState(state State, reason Reason) {
 	s := &e.sv
 	changed := s.state != state || s.reason != reason
