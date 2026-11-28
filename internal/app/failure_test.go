@@ -16,6 +16,7 @@ import (
 
 	"github.com/comms-broker/gm-runner/internal/engine/enginetest"
 	runnerv1 "github.com/comms-broker/gm-runner/internal/gen/commsbroker/runner/v1"
+	"github.com/comms-broker/gm-runner/internal/keys"
 	"github.com/comms-broker/gm-runner/internal/logx"
 )
 
@@ -277,13 +278,23 @@ func TestLoserOfAStolenLeaseExitsWithoutWriting(t *testing.T) {
 }
 
 func TestLogRedactKeyTagsIDs(t *testing.T) {
-	t.Parallel()
 	e := newEnv(t)
+	logx.SetRedactKey(nil)
 	in := e.start()
+	got := logx.ID("m-1")
 	if err := in.stop(); err != nil {
 		t.Fatal(err)
 	}
-	if tag := logx.ID("m-1"); !strings.HasPrefix(tag, "#") {
-		t.Fatalf("after a start the redactor has no key: %q", tag)
+	m, err := keys.FromBytes(e.master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := m.Subkey(keys.LabelLogRedact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logx.SetRedactKey(sub)
+	if want := logx.ID("m-1"); got != want || !strings.HasPrefix(got, "#") {
+		t.Fatalf("tag after a start %q, want %q under the log-redact subkey", got, want)
 	}
 }
