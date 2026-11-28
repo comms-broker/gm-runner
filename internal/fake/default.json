@@ -15,6 +15,9 @@
     {"conversation": {"id": "1004", "name": "Alice Example", "participants": [{"address": "+15550100021", "name": "Alice Example"}]}},
     {"message": {"chat": "1004", "id": "m-1004-1", "from": "+15550100021", "text": "Sent as SMS because RCS is unavailable."}},
     {"conversation": {"id": "1005", "name": "EXAMPLEBANK", "participants": [{"address": "EXAMPLEBANK"}]}},
-    {"message": {"chat": "1005", "id": "m-1005-1", "from": "EXAMPLEBANK", "text": "Your one-time code is ready in the app."}}
+    {"message": {"chat": "1005", "id": "m-1005-1", "from": "EXAMPLEBANK", "text": "Your one-time code is ready in the app."}},
+    {"message": {"chat": "1001", "id": "m-1001-3", "from": "+15550100021", "text": "Pack a headlamp for the walk back."}},
+    {"message": {"chat": "1001", "id": "m-1001-4", "from": "+15550100021", "text": "We meet at the lighthouse car park."}},
+    {"message": {"chat": "1001", "id": "m-1001-5", "from": "+15550100021", "text": "On Sunday we could drive up to the glacier viewpoint."}}
   ]
 }

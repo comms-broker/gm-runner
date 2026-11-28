@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
+	"regexp"
 	"sync"
 	"testing"
 	"time"
@@ -16,6 +17,8 @@ import (
 )
 
 const owner = "+15550100010"
+
+const defaultEvents = 18
 
 func mustScript(t *testing.T, src string) *fake.Script {
 	t.Helper()
@@ -187,7 +190,7 @@ func TestDefaultScriptPlayback(t *testing.T) {
 	if err := c.Connect(context.Background(), 7); err != nil {
 		t.Fatal(err)
 	}
-	events := col.waitData(t, 15)
+	events := col.waitData(t, defaultEvents)
 	alice, _ := engine.ParticipantFromPhone("+15550100021")
 	self, _ := engine.ParticipantFromPhone(owner)
 	bank, _ := engine.ParticipantFromAddress("EXAMPLEBANK")
@@ -237,6 +240,12 @@ func TestDefaultScriptPlayback(t *testing.T) {
 	}
 	if m := events[14].(engine.Message); m.Sender != bank {
 		t.Fatalf("short code sender = %+v", m)
+	}
+	for i, word := range []string{"headlamp", "lighthouse", "glacier"} {
+		m := events[15+i].(engine.Message)
+		if m.Chat.String() != "gm:1001" || m.FromMe || m.Sender != alice || m.Redelivered || !regexp.MustCompile(`\b`+word+`\b`).MatchString(m.Text) {
+			t.Fatalf("searchable message %q = %+v", word, m)
+		}
 	}
 	other, _ := engine.NewMedia("fake-media-nope", bytes.Repeat([]byte{1}, 32), "", 1, engine.MediaFile)
 	if _, err := c.FetchMedia(context.Background(), other); !errors.Is(err, fake.ErrUnknownMedia) {

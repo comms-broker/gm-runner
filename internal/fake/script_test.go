@@ -197,4 +197,20 @@ func TestDefaultScript(t *testing.T) {
 	if !fallback {
 		t.Fatal("the default script lacks a contact under two direct conversation ids")
 	}
+	direct := map[string]bool{}
+	for _, step := range s.Steps {
+		if step.Conversation != nil {
+			direct[step.Conversation.ID] = !step.Conversation.Group
+		}
+	}
+	for _, word := range []string{"headlamp", "lighthouse", "glacier"} {
+		found := false
+		for _, step := range s.Steps {
+			m := step.Message
+			found = found || m != nil && direct[m.Chat] && m.TS == nil && regexp.MustCompile(`\b`+word+`\b`).MatchString(m.Text)
+		}
+		if !found {
+			t.Fatalf("the default script has no live text in a direct chat with %q", word)
+		}
+	}
 }

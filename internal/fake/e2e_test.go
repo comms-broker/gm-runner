@@ -72,7 +72,7 @@ func TestEndToEndPairByQR(t *testing.T) {
 			t.Fatalf("a QR payload was issued without an expiry: %+v", n)
 		}
 	}
-	events := r.waitData(15)
+	events := r.waitData(defaultEvents)
 	if _, ok := events[0].(engine.Conversation); !ok {
 		t.Fatalf("first event = %T", events[0])
 	}
@@ -106,7 +106,7 @@ func TestEndToEndPairByEmoji(t *testing.T) {
 	}
 	r.notes.WaitFor(t, enginetest.Note{Kind: "paired", Identity: owner})
 	r.wait(engine.StateConnected, "", true)
-	r.waitData(15)
+	r.waitData(defaultEvents)
 }
 
 func TestEndToEndOwnerMismatch(t *testing.T) {
@@ -167,7 +167,7 @@ func TestEndToEndReconnectWithBackoff(t *testing.T) {
 	r.wait(engine.StateConnecting, "", true)
 	r.clock.Advance(time.Millisecond)
 	r.wait(engine.StateConnected, "", true)
-	r.waitData(15)
+	r.waitData(defaultEvents)
 }
 
 func TestEndToEndDisconnectStepResumes(t *testing.T) {
@@ -326,10 +326,10 @@ func TestEndToEndSessionSurvivesARestart(t *testing.T) {
 	if st := e.Status(); st.Identity != owner {
 		t.Fatalf("status after the restart = %+v", st)
 	}
-	resumed := sink.waitData(t, 15-len(taken))
+	resumed := sink.waitData(t, defaultEvents-len(taken))
 	time.Sleep(50 * time.Millisecond)
-	if got := sink.data(); len(got) != 15-len(taken) {
-		t.Fatalf("after %d events taken before the restart, %d were played after it, want %d", len(taken), len(got), 15-len(taken))
+	if got := sink.data(); len(got) != defaultEvents-len(taken) {
+		t.Fatalf("after %d events taken before the restart, %d were played after it, want %d", len(taken), len(got), defaultEvents-len(taken))
 	}
 	if fmt.Sprintf("%+v", resumed[0]) == fmt.Sprintf("%+v", taken[len(taken)-1]) {
 		t.Fatalf("the last event taken before the restart was played again: %+v", resumed[0])
