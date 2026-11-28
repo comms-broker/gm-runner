@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
@@ -39,6 +40,7 @@ func TestMain(m *testing.M) { testdb.Main(m) }
 type env struct {
 	t      *testing.T
 	acct   *testdb.Account
+	db     *pgxpool.Pool
 	aws    *awstest.Server
 	master []byte
 	vars   map[string]string
@@ -55,7 +57,12 @@ func newEnv(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &env{t: t, acct: acct, aws: srv, master: master}
+	pool, err := pgxpool.New(context.Background(), acct.SuperuserDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	e := &env{t: t, acct: acct, db: pool, aws: srv, master: master}
 	e.exec("UPDATE accounts SET wrapped_key = $1 WHERE id = $2", wrapped, acct.AccountID)
 	e.vars = map[string]string{
 		"CB_TENANT_ID":       acct.TenantID,
@@ -82,7 +89,7 @@ func (e *env) exec(sql string, args ...any) {
 	e.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if _, err := e.acct.Superuser.Exec(ctx, sql, args...); err != nil {
+	if _, err := e.db.Exec(ctx, sql, args...); err != nil {
 		e.t.Fatalf("%s: %v", sql, err)
 	}
 }
@@ -92,7 +99,7 @@ func (e *env) count(sql string, args ...any) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	var n int
-	if err := e.acct.Superuser.QueryRow(ctx, sql, args...).Scan(&n); err != nil {
+	if err := e.db.QueryRow(ctx, sql, args...).Scan(&n); err != nil {
 		e.t.Fatalf("%s: %v", sql, err)
 	}
 	return n
@@ -131,7 +138,7 @@ func (e *env) inbox() []*runnerv1.InboxEnvelope {
 	e.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	rows, err := e.acct.Superuser.Query(ctx, "SELECT payload FROM inbox WHERE account_id = $1 ORDER BY seq", e.acct.AccountID)
+	rows, err := e.db.Query(ctx, "SELECT payload FROM inbox WHERE account_id = $1 ORDER BY seq", e.acct.AccountID)
 	if err != nil {
 		e.t.Fatal(err)
 	}

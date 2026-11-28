@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/comms-broker/gm-runner/internal/budget"
 	"github.com/comms-broker/gm-runner/internal/buildinfo"
@@ -33,6 +34,7 @@ import (
 	"github.com/comms-broker/gm-runner/internal/safego"
 	"github.com/comms-broker/gm-runner/internal/seal"
 	"github.com/comms-broker/gm-runner/internal/store"
+	"github.com/comms-broker/gm-runner/internal/transport"
 	"github.com/comms-broker/gm-runner/internal/transport/awsconf"
 	"github.com/comms-broker/gm-runner/internal/transport/bus"
 	"github.com/comms-broker/gm-runner/internal/transport/kms"
@@ -150,16 +152,19 @@ func run(ctx context.Context, cfg config.Config, stdout io.Writer, d deps) (err 
 			r.log.Error("runner failed", slog.String("event", "failed"), slog.String("error", err.Error()))
 		}
 	}()
-	if err := r.openStore(ctx, &c); err != nil {
-		return err
-	}
+	r.aws = r.newAWSClients(&c)
 	if err := r.startTransports(ctx, &c); err != nil {
 		return err
 	}
 	if err := r.startListeners(&c); err != nil {
 		return err
 	}
-	r.startBacklog(&c)
+	if err := r.openUntilReady(ctx, &c); err != nil {
+		if ctx.Err() != nil {
+			return r.drainIdle()
+		}
+		return err
+	}
 
 	instance, err := d.instanceID()
 	if err != nil {
@@ -182,17 +187,59 @@ func run(ctx context.Context, cfg config.Config, stdout io.Writer, d deps) (err 
 		stopAcquire()
 		return errors.Join(err, ignoreCanceled(<-acquired))
 	}
+	r.startBacklog(&c)
 	return r.serve(ctx, &c, l)
 }
 
-func (r *runner) openStore(ctx context.Context, c *cleanup) error {
+func (r *runner) openUntilReady(ctx context.Context, c *cleanup) error {
+	for attempt := 1; ; attempt++ {
+		err := r.openStore(ctx)
+		if err == nil {
+			c.push(r.store.Close)
+			return nil
+		}
+		if r.store != nil {
+			r.store.Close()
+			r.store = nil
+		}
+		if ctx.Err() != nil || !retryableStart(err) {
+			return err
+		}
+		if attempt == 1 {
+			r.log.Warn("the database or KMS is not available yet, retrying", slog.String("event", "start_retry"), slog.String("error", err.Error()))
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-r.deps.clock.After(LeaseEvery):
+		case err := <-r.serveErr:
+			return err
+		}
+	}
+}
+
+func retryableStart(err error) bool {
+	if store.Transient(err) || transport.IsRetryable(err) {
+		return true
+	}
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
+		switch pgErr.Code {
+		case "53300", "57P03":
+			return true
+		}
+		return false
+	}
+	_, isNet := errors.AsType[net.Error](err)
+	return isNet
+}
+
+func (r *runner) openStore(ctx context.Context) error {
 	cfg := r.cfg
 	st, err := store.Open(ctx, store.Config{DSN: cfg.DatabaseURL().Reveal(), TenantID: cfg.TenantID(), AccountID: cfg.AccountID()})
 	if err != nil {
 		return fmt.Errorf("app: open the database: %w", err)
 	}
 	r.store = st
-	c.push(st.Close)
 	acct, err := st.Account(ctx)
 	switch {
 	case errors.Is(err, store.ErrAccountDeleted):
@@ -208,7 +255,6 @@ func (r *runner) openStore(ctx context.Context, c *cleanup) error {
 	case acct.Sandbox && cfg.Engine() == config.EngineReal:
 		return ErrSandboxReal
 	}
-	r.aws = r.newAWSClients(c)
 	master, err := keys.Unwrap(ctx, kms.New(r.aws), acct.WrappedKey, cfg.KMSKeyID(), cfg.TenantID(), cfg.AccountID())
 	if err != nil {
 		return fmt.Errorf("app: unwrap the account key: %w", err)
@@ -559,8 +605,9 @@ func (r *runner) drainIdle() error {
 	r.log.Info("draining before the lease was acquired", slog.String("event", "drain"))
 	r.stopServers()
 	r.flushEvents(ctx)
-	r.stopBacklog()
-	r.store.Close()
+	if r.store != nil {
+		r.store.Close()
+	}
 	r.log.Info("drained", slog.String("event", "drained"))
 	return nil
 }
