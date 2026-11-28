@@ -15,8 +15,15 @@ connector distinguishes them by comparing a stored text hash and media ids
 ## Decision
 
 - The adapter computes a fingerprint over subject, text parts and attachment references
-  (media id, or the action id while pending). It remembers the fingerprint of every message
-  the engine *took* (bounded, 8192 entries, per process).
+  (media id, or the action id while pending). For outgoing messages the reference of an
+  available attachment omits the media id, because the phone re-uploads what it sent and
+  the id changes between status updates; the connector likewise ignores media changes on
+  outgoing messages (`MessageWasEdited`). It remembers the fingerprint and the attachment
+  descriptors of every message the engine *took* (bounded, 8192 entries, per process).
+- An update that reports an attachment without media where the remembered message had a
+  descriptor at the same position keeps the remembered descriptor, as the connector refuses
+  to replace bridged media with an unavailable update (`ConvertEdit`). Such an update alone
+  is therefore not an edit, and an edit of the text carries the old descriptor.
 - First sighting: `Message` (with `Fingerprint`). Same fingerprint: nothing (status,
   reaction or duplicate). Different fingerprint: `Edit` with the full new content.
   `MESSAGE_DELETED`: `Revoke`. Reactions are ignored.
@@ -38,3 +45,6 @@ connector distinguishes them by comparing a stored text hash and media ids
   `Message` with an id the inbox already holds and a different `Fingerprint`. The inbox must
   treat "known id, new fingerprint" as an edit.
 - Media becoming available after a pending placeholder is reported as an `Edit`.
+- After a restart an unavailable update of a message with media arrives as a `Message` with
+  a pending attachment and a new `Fingerprint`; the inbox must not replace a descriptor it
+  holds with a pending one.

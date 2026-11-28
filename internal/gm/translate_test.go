@@ -173,7 +173,7 @@ type msgCase struct {
 	name string
 	msg  *gmproto.Message
 	conv *gmproto.Conversation
-	prev string
+	prev seenMessage
 	old  bool
 	want func(t *testing.T, ev engine.Event, fp string)
 	skip bool
@@ -196,8 +196,8 @@ func TestConvertMessage(t *testing.T) {
 	smsText := base("20", "3", gmproto.MessageStatusType_INCOMING_COMPLETE, text("parcel"))
 	smsText.Type = 1
 	firstFP := func() string {
-		_, fp, _ := convertMessage(base("11", "5", gmproto.MessageStatusType_INCOMING_COMPLETE, text("hello")), directRCS(), false, "")
-		return fp
+		_, seen, _ := convertMessage(base("11", "5", gmproto.MessageStatusType_INCOMING_COMPLETE, text("hello")), directRCS(), false, seenMessage{})
+		return seen.fp
 	}()
 	withReaction := base("11", "5", gmproto.MessageStatusType_INCOMING_COMPLETE, text("hello"))
 	withReaction.Reactions = []*gmproto.ReactionEntry{{Data: &gmproto.ReactionData{Type: gmproto.EmojiType_LOVE}, ParticipantIDs: []string{"1"}}}
@@ -247,7 +247,7 @@ func TestConvertMessage(t *testing.T) {
 				t.Fatalf("echo = %+v", m)
 			}
 		}},
-		{name: "edit", msg: base("11", "5", gmproto.MessageStatusType_INCOMING_COMPLETE, text("hello, edited")), conv: directRCS(), prev: firstFP, want: func(t *testing.T, ev engine.Event, fp string) {
+		{name: "edit", msg: base("11", "5", gmproto.MessageStatusType_INCOMING_COMPLETE, text("hello, edited")), conv: directRCS(), prev: seenMessage{fp: firstFP}, want: func(t *testing.T, ev engine.Event, fp string) {
 			e := ev.(engine.Edit)
 			if e.ID != "m1" || e.Text != "hello, edited" || e.Fingerprint == firstFP || e.Fingerprint != fp || e.Sender != pid(t, aliceNumber) {
 				t.Fatalf("edit = %+v", e)
@@ -264,8 +264,8 @@ func TestConvertMessage(t *testing.T) {
 				t.Fatalf("own revoke = %+v", r)
 			}
 		}},
-		{name: "reaction only", msg: withReaction, conv: directRCS(), prev: firstFP, skip: true},
-		{name: "status update only", msg: base("11", "5", gmproto.MessageStatusType_INCOMING_DISPLAYED, text("hello")), conv: directRCS(), prev: firstFP, skip: true},
+		{name: "reaction only", msg: withReaction, conv: directRCS(), prev: seenMessage{fp: firstFP}, skip: true},
+		{name: "status update only", msg: base("11", "5", gmproto.MessageStatusType_INCOMING_DISPLAYED, text("hello")), conv: directRCS(), prev: seenMessage{fp: firstFP}, skip: true},
 		{name: "unknown content", msg: base("11", "5", gmproto.MessageStatusType_INCOMING_UNKNOWN_CONTENT_TYPE), conv: directRCS(), want: func(t *testing.T, ev engine.Event, _ string) {
 			if m := ev.(engine.Message); !m.Unsupported || m.Text != "" || len(m.Attachments) != 0 {
 				t.Fatalf("unknown content = %+v", m)
@@ -312,7 +312,7 @@ func TestConvertMessage(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ev, fp, ok := convertMessage(tt.msg, tt.conv, tt.old, tt.prev)
+			ev, seen, ok := convertMessage(tt.msg, tt.conv, tt.old, tt.prev)
 			if tt.skip {
 				if ok || ev != nil {
 					t.Fatalf("expected no event, got %+v", ev)
@@ -322,7 +322,7 @@ func TestConvertMessage(t *testing.T) {
 			if !ok {
 				t.Fatal("no event")
 			}
-			tt.want(t, ev, fp)
+			tt.want(t, ev, seen.fp)
 		})
 	}
 }
@@ -333,17 +333,59 @@ func TestFingerprintChangesWhenMediaArrives(t *testing.T) {
 	pendingMsg := &gmproto.Message{MessageID: "m", ConversationID: "1", MessageStatus: status(gmproto.MessageStatusType_INCOMING_COMPLETE), MessageInfo: []*gmproto.MessageInfo{
 		{ActionMessageID: strp("a"), Data: &gmproto.MessageInfo_MediaContent{MediaContent: &gmproto.MediaContent{MimeType: "image/png"}}},
 	}}
-	_, fp1, _ := convertMessage(pendingMsg, nil, false, "")
+	_, seen1, _ := convertMessage(pendingMsg, nil, false, seenMessage{})
 	ready := &gmproto.Message{MessageID: "m", ConversationID: "1", MessageStatus: status(gmproto.MessageStatusType_INCOMING_COMPLETE), MessageInfo: []*gmproto.MessageInfo{
 		{ActionMessageID: strp("a"), Data: &gmproto.MessageInfo_MediaContent{MediaContent: &gmproto.MediaContent{MimeType: "image/png", MediaID: "x", DecryptionKey: mediaKey}}},
 	}}
-	ev, fp2, ok := convertMessage(ready, nil, false, fp1)
-	if !ok || fp1 == fp2 {
+	ev, seen2, ok := convertMessage(ready, nil, false, seen1)
+	if !ok || seen1.fp == seen2.fp {
 		t.Fatal("media becoming available did not change the fingerprint")
 	}
 	if e := ev.(engine.Edit); e.Attachments[0].Pending() {
 		t.Fatal("the edit still reports pending media")
 	}
+}
+
+func TestMediaChangesThatAreNotEdits(t *testing.T) {
+	media := func(st gmproto.MessageStatusType, key, id string) *gmproto.Message {
+		return &gmproto.Message{MessageID: "m", ConversationID: "11", ParticipantID: key, MessageStatus: status(st), MessageInfo: []*gmproto.MessageInfo{
+			text("look"),
+			{ActionMessageID: strp("a"), Data: &gmproto.MessageInfo_MediaContent{MediaContent: &gmproto.MediaContent{MimeType: "image/png", MediaID: id, DecryptionKey: mediaKey, Size: 10}}},
+		}}
+	}
+	t.Run("an outgoing message gets a new media id", func(t *testing.T) {
+		_, first, ok := convertMessage(media(gmproto.MessageStatusType_OUTGOING_SENDING, "1", "up-1"), directRCS(), false, seenMessage{})
+		if !ok {
+			t.Fatal("no first sighting")
+		}
+		if ev, _, ok := convertMessage(media(gmproto.MessageStatusType_OUTGOING_COMPLETE, "1", "up-2"), directRCS(), false, first); ok {
+			t.Fatalf("a new media id on an outgoing message produced %+v", ev)
+		}
+	})
+	t.Run("an incoming message gets a new media id", func(t *testing.T) {
+		_, first, _ := convertMessage(media(gmproto.MessageStatusType_INCOMING_COMPLETE, "5", "in-1"), directRCS(), false, seenMessage{})
+		ev, _, ok := convertMessage(media(gmproto.MessageStatusType_INCOMING_COMPLETE, "5", "in-2"), directRCS(), false, first)
+		if e, isEdit := ev.(engine.Edit); !ok || !isEdit || e.Attachments[0].Media.ID() != "in-2" {
+			t.Fatalf("a replaced incoming attachment = %+v", ev)
+		}
+	})
+	t.Run("available media is never replaced by an unavailable update", func(t *testing.T) {
+		_, first, _ := convertMessage(media(gmproto.MessageStatusType_INCOMING_COMPLETE, "5", "in-1"), directRCS(), false, seenMessage{})
+		ev, kept, ok := convertMessage(media(gmproto.MessageStatusType_INCOMING_COMPLETE, "5", ""), directRCS(), false, first)
+		if ok {
+			t.Fatalf("an unavailable update produced %+v", ev)
+		}
+		if len(kept.media) != 1 || kept.media[0].ID() != "in-1" {
+			t.Fatal("the remembered descriptor was lost")
+		}
+		withText := media(gmproto.MessageStatusType_INCOMING_COMPLETE, "5", "")
+		withText.MessageInfo[0] = text("look again")
+		ev, _, ok = convertMessage(withText, directRCS(), false, kept)
+		e, isEdit := ev.(engine.Edit)
+		if !ok || !isEdit || e.Attachments[0].Pending() || e.Attachments[0].Media.ID() != "in-1" {
+			t.Fatalf("a text edit with unavailable media = %+v", ev)
+		}
+	})
 }
 
 func TestMediaMime(t *testing.T) {
@@ -362,8 +404,9 @@ func TestMediaMime(t *testing.T) {
 			t.Fatalf("mediaMime(%v) = %q, want %q", tt.in.GetFormat(), got, tt.want)
 		}
 	}
-	a, ref := convertAttachment(&gmproto.MessageInfo{ActionMessageID: strp("z")}, &gmproto.MediaContent{})
-	if !a.Pending() || a.Kind != engine.MediaFile || ref != "pending:z" {
-		t.Fatalf("bare attachment = %+v %q", a, ref)
+	bare := &gmproto.Message{MessageInfo: []*gmproto.MessageInfo{{ActionMessageID: strp("z"), Data: &gmproto.MessageInfo_MediaContent{MediaContent: &gmproto.MediaContent{}}}}}
+	atts, refs := attachments(bare, false, nil)
+	if len(atts) != 1 || !atts[0].Pending() || atts[0].Kind != engine.MediaFile || refs[0] != "pending:z" {
+		t.Fatalf("bare attachment = %+v %q", atts, refs)
 	}
 }

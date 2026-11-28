@@ -52,7 +52,7 @@ type Client struct {
 	pair     *pairing
 	pairedAt time.Time
 	dbSync   time.Time
-	seen     *boundedMap[string]
+	seen     *boundedMap[seenMessage]
 	convs    *boundedMap[*gmproto.Conversation]
 }
 
@@ -84,7 +84,7 @@ func New(o Options) (*Client, error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	c := &Client{log: log, settings: exhttp.SensibleClientSettings, seen: newBoundedMap[string](maxFingerprints), convs: newBoundedMap[*gmproto.Conversation](maxConversations)}
+	c := &Client{log: log, settings: exhttp.SensibleClientSettings, seen: newBoundedMap[seenMessage](maxFingerprints), convs: newBoundedMap[*gmproto.Conversation](maxConversations)}
 	c.base = o.Transport
 	if c.base == nil {
 		c.base = c.settings.Configure(&http.Transport{})
@@ -345,12 +345,12 @@ func (c *Client) onMessage(cn *connection, m *libgm.WrappedMessage) {
 	}
 	key := messageKey(chat, m.GetMessageID())
 	prev, _ := c.seen.get(key)
-	ev, fp, ok := convertMessage(m.Message, conv, m.IsOld, prev)
+	ev, seen, ok := convertMessage(m.Message, conv, m.IsOld, prev)
 	if !ok {
 		return
 	}
-	if c.deliver(cn, ev) && fp != "" {
-		c.seen.put(key, fp)
+	if c.deliver(cn, ev) && seen.fp != "" {
+		c.seen.put(key, seen)
 	}
 }
 

@@ -181,7 +181,12 @@ func mediaMime(c *gmproto.MediaContent) string {
 	return ""
 }
 
-func convertAttachment(info *gmproto.MessageInfo, c *gmproto.MediaContent) (engine.Attachment, string) {
+type seenMessage struct {
+	fp    string
+	media []engine.Media
+}
+
+func convertAttachment(c *gmproto.MediaContent) engine.Attachment {
 	mime := mediaMime(c)
 	a := engine.Attachment{Kind: engine.MediaKindFromMime(mime), MimeType: mime, Size: c.GetSize(), Name: c.GetMediaName()}
 	if a.Kind == engine.MediaUnknown {
@@ -193,27 +198,45 @@ func convertAttachment(info *gmproto.MessageInfo, c *gmproto.MediaContent) (engi
 	}
 	if m, err := engine.NewMedia(id, key, mime, max(c.GetSize(), 0), a.Kind); err == nil {
 		a.Media = m
-		return a, "media:" + id
 	}
-	return a, "pending:" + info.GetActionMessageID()
+	return a
 }
 
-func attachments(m *gmproto.Message) ([]engine.Attachment, []string) {
+func attachments(m *gmproto.Message, fromMe bool, prev []engine.Media) ([]engine.Attachment, []string) {
 	var out []engine.Attachment
 	var refs []string
 	for _, info := range m.GetMessageInfo() {
-		var media *gmproto.MediaContent
-		switch data := info.GetData().(type) {
-		case *gmproto.MessageInfo_MediaContent:
-			media = data.MediaContent
-		default:
+		data, ok := info.GetData().(*gmproto.MessageInfo_MediaContent)
+		if !ok {
 			continue
 		}
-		a, ref := convertAttachment(info, media)
+		a := convertAttachment(data.MediaContent)
+		if i := len(out); a.Pending() && i < len(prev) && !prev[i].IsZero() {
+			a.Media = prev[i]
+		}
+		ref := "pending:" + info.GetActionMessageID()
+		switch {
+		case a.Pending():
+		case fromMe:
+			ref = "media"
+		default:
+			ref = "media:" + a.Media.ID()
+		}
 		out = append(out, a)
 		refs = append(refs, ref)
 	}
 	return out, refs
+}
+
+func mediaOf(atts []engine.Attachment) []engine.Media {
+	if len(atts) == 0 {
+		return nil
+	}
+	out := make([]engine.Media, len(atts))
+	for i, a := range atts {
+		out[i] = a.Media
+	}
+	return out
 }
 
 func fingerprint(subject, text string, refs []string) string {
@@ -227,11 +250,11 @@ func fingerprint(subject, text string, refs []string) string {
 
 func messageKey(chat engine.ChatID, id string) string { return chat.ConversationID() + "\x00" + id }
 
-func convertMessage(m *gmproto.Message, conv *gmproto.Conversation, redelivered bool, prev string) (engine.Event, string, bool) {
+func convertMessage(m *gmproto.Message, conv *gmproto.Conversation, redelivered bool, prev seenMessage) (engine.Event, seenMessage, bool) {
 	class := classify(m.GetMessageStatus().GetStatus())
 	chat, err := engine.NewChatID(m.GetConversationID())
 	if class == classSkip || err != nil || m.GetMessageID() == "" {
-		return nil, "", false
+		return nil, seenMessage{}, false
 	}
 	status := m.GetMessageStatus().GetStatus()
 	key := m.GetParticipantID()
@@ -248,24 +271,25 @@ func convertMessage(m *gmproto.Message, conv *gmproto.Conversation, redelivered 
 	fromMe := !incoming(status) && (outgoing(status) || sender.self || (!known && key == "1"))
 	ts := time.UnixMicro(m.GetTimestamp()).UTC()
 	if class == classRevoke {
-		return engine.Revoke{Chat: chat, ID: m.GetMessageID(), Sender: sender.id, SenderKey: key, FromMe: fromMe, Timestamp: ts}, "", true
+		return engine.Revoke{Chat: chat, ID: m.GetMessageID(), Sender: sender.id, SenderKey: key, FromMe: fromMe, Timestamp: ts}, seenMessage{}, true
 	}
 	text, subject := messageText(m), m.GetSubject()
-	atts, refs := attachments(m)
+	atts, refs := attachments(m, fromMe, prev.media)
 	fp := fingerprint(subject, text, refs)
+	seen := seenMessage{fp: fp, media: mediaOf(atts)}
 	switch {
-	case prev == fp:
-		return nil, fp, false
-	case prev != "":
+	case prev.fp == fp:
+		return nil, seen, false
+	case prev.fp != "":
 		return engine.Edit{
 			Chat: chat, ID: m.GetMessageID(), Sender: sender.id, SenderKey: key, FromMe: fromMe, Timestamp: ts,
 			Text: text, Subject: subject, Attachments: atts, Fingerprint: fp,
-		}, fp, true
+		}, seen, true
 	}
 	return engine.Message{
 		Chat: chat, ID: m.GetMessageID(), SendID: m.GetTmpID(), Sender: sender.id, SenderKey: key, FromMe: fromMe, Timestamp: ts,
 		Protocol: messageProtocol(m.GetType(), conv), Text: text, Subject: subject, ReplyTo: m.GetReplyMessage().GetMessageID(),
 		Attachments: atts, Fingerprint: fp, Redelivered: redelivered,
 		Unsupported: text == "" && subject == "" && len(atts) == 0,
-	}, fp, true
+	}, seen, true
 }
