@@ -31,6 +31,17 @@ func drawLimits(t *rapid.T, prefix string) Limits {
 	}
 }
 
+func drawAnyLimits(t *rapid.T, prefix string) Limits {
+	l := drawLimits(t, prefix)
+	switch rapid.IntRange(0, 3).Draw(t, prefix+"off") {
+	case 1:
+		l.PerMinute, l.Burst, l.NoMinuteLimit = 0, 0, true
+	case 2:
+		l.PerDay, l.NoDayLimit = 0, true
+	}
+	return l
+}
+
 func drawStep(t *rapid.T) int64 {
 	switch rapid.IntRange(0, 9).Draw(t, "stepKind") {
 	case 0:
@@ -130,11 +141,24 @@ func checkInvariants(t *rapid.T, b *Budget) {
 	if len(b.st.sends) > b.limits.PerDay || !slices.IsSorted(b.st.sends) {
 		t.Fatalf("sends %v violate PerDay %d or order", b.st.sends, b.limits.PerDay)
 	}
+	if b.limits.NoMinuteLimit && (b.capacity != 0 || b.st.tokens != 0) {
+		t.Fatalf("tokens %d of capacity %d kept without a minute limit", b.st.tokens, b.capacity)
+	}
+}
+
+func instantBound(l Limits) int {
+	switch {
+	case l.NoMinuteLimit:
+		return l.PerDay
+	case l.NoDayLimit:
+		return l.Burst
+	}
+	return min(l.Burst, l.PerDay)
 }
 
 func TestPropertyWindowBounds(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
-		l := drawLimits(t, "")
+		l := drawAnyLimits(t, "")
 		w := rapid.Int64Range(1, 5*minute).Draw(t, "window")
 		r := newRunner(t, l)
 		for range rapid.IntRange(1, 400).Draw(t, "steps") {
@@ -144,13 +168,15 @@ func TestPropertyWindowBounds(t *testing.T) {
 		if !slices.IsSorted(r.granted) {
 			t.Fatalf("grant instants went backwards: %v", r.granted)
 		}
-		if got, bound := maxInWindow(r.granted, minute), windowBound(l, minute); got > bound {
-			t.Fatalf("%d grants in a 60s window, bound %d", got, bound)
+		if !l.NoMinuteLimit {
+			if got, bound := maxInWindow(r.granted, minute), windowBound(l, minute); got > bound {
+				t.Fatalf("%d grants in a 60s window, bound %d", got, bound)
+			}
+			if got, bound := maxInWindow(r.granted, w), windowBound(l, w); got > bound {
+				t.Fatalf("%d grants in a %v window, bound %d", got, time.Duration(w), bound)
+			}
 		}
-		if got, bound := maxInWindow(r.granted, w), windowBound(l, w); got > bound {
-			t.Fatalf("%d grants in a %v window, bound %d", got, time.Duration(w), bound)
-		}
-		if got := maxInWindow(r.granted, day); got > l.PerDay {
+		if got := maxInWindow(r.granted, day); !l.NoDayLimit && got > l.PerDay {
 			t.Fatalf("%d grants in 24h, PerDay %d", got, l.PerDay)
 		}
 	})
@@ -176,7 +202,7 @@ func TestPropertyWindowBoundIsTight(t *testing.T) {
 
 func TestPropertyRetryAtIsEarliest(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
-		r := newRunner(t, drawLimits(t, ""))
+		r := newRunner(t, drawAnyLimits(t, ""))
 		for range rapid.IntRange(1, 300).Draw(t, "steps") {
 			a := r.draw(t)
 			before := clone(r.b)
@@ -199,7 +225,7 @@ func TestPropertyRetryAtIsEarliest(t *testing.T) {
 
 func TestPropertySnapshotRoundTrip(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
-		l := drawLimits(t, "")
+		l := drawAnyLimits(t, "")
 		r := newRunner(t, l)
 		for range rapid.IntRange(0, 200).Draw(t, "prefix") {
 			r.apply(r.draw(t))
@@ -228,11 +254,11 @@ func TestPropertySnapshotRoundTrip(t *testing.T) {
 
 func TestPropertyRestoreNeverExceedsFresh(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
-		src := newRunner(t, drawLimits(t, "src"))
+		src := newRunner(t, drawAnyLimits(t, "src"))
 		for range rapid.IntRange(0, 200).Draw(t, "prefix") {
 			src.apply(src.draw(t))
 		}
-		l := drawLimits(t, "dst")
+		l := drawAnyLimits(t, "dst")
 		restored, err := New(l)
 		if err != nil {
 			t.Fatal(err)
@@ -261,12 +287,12 @@ func TestPropertyRestoreNeverExceedsFresh(t *testing.T) {
 
 func TestPropertyRefundNeverExceedsLimits(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
-		l := drawLimits(t, "")
+		l := drawAnyLimits(t, "")
 		r := newRunner(t, l)
 		for range rapid.IntRange(0, 200).Draw(t, "steps") {
 			r.apply(r.draw(t))
 		}
-		for range rapid.IntRange(0, 3*l.PerMinute).Draw(t, "refunds") {
+		for range rapid.IntRange(0, 3*max(l.PerMinute, l.PerDay)).Draw(t, "refunds") {
 			r.b.Refund(time.Unix(0, r.clock))
 			checkInvariants(t, r.b)
 		}
@@ -277,15 +303,15 @@ func TestPropertyRefundNeverExceedsLimits(t *testing.T) {
 			}
 			granted++
 		}
-		if granted > min(l.Burst, l.PerDay) {
-			t.Fatalf("granted %d at one instant after refunds, limit %d", granted, min(l.Burst, l.PerDay))
+		if granted > instantBound(l) {
+			t.Fatalf("granted %d at one instant after refunds, limit %d", granted, instantBound(l))
 		}
 	})
 }
 
 func TestPropertyClockRegressionIsMonotonic(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
-		r := newRunner(t, drawLimits(t, ""))
+		r := newRunner(t, drawAnyLimits(t, ""))
 		for range rapid.IntRange(1, 200).Draw(t, "steps") {
 			r.apply(r.draw(t))
 		}

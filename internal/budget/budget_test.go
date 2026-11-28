@@ -35,6 +35,10 @@ func TestInvalidLimits(t *testing.T) {
 		{Burst: -1},
 		{PerMinute: MaxPerMinute + 1},
 		{PerDay: MaxPerDay + 1},
+		{NoMinuteLimit: true, NoDayLimit: true},
+		{NoMinuteLimit: true, PerMinute: 5},
+		{NoMinuteLimit: true, Burst: 1},
+		{NoDayLimit: true, PerDay: 3},
 	} {
 		if _, err := New(l); !errors.Is(err, ErrInvalidLimits) {
 			t.Errorf("New(%+v) error = %v, want ErrInvalidLimits", l, err)
@@ -239,5 +243,98 @@ func TestDailyDenialAtUnixEpochIsNotAGrant(t *testing.T) {
 	}
 	if want := time.Unix(0, 0).UTC(); !retryAt.Equal(want) {
 		t.Fatalf("retryAt %v, want %v", retryAt, want)
+	}
+}
+
+func TestMinuteLimitOff(t *testing.T) {
+	b := mustNew(t, Limits{NoMinuteLimit: true, PerDay: 50})
+	if got, want := b.Limits(), (Limits{NoMinuteLimit: true, PerDay: 50}); got != want {
+		t.Fatalf("limits = %+v, want %+v", got, want)
+	}
+	for i := range 50 {
+		if ok, _ := b.Reserve(epoch); !ok {
+			t.Fatalf("reservation %d denied without a minute limit", i)
+		}
+	}
+	if ok, at := b.Reserve(epoch); ok || !at.Equal(epoch.Add(Window)) {
+		t.Fatalf("over the day limit: ok=%v retryAt=%v", ok, at)
+	}
+	if !b.Refund(epoch) {
+		t.Fatal("refund failed")
+	}
+	if ok, _ := b.Reserve(epoch); !ok {
+		t.Fatal("refunded reservation not available")
+	}
+}
+
+func TestDayLimitOff(t *testing.T) {
+	b := mustNew(t, Limits{PerMinute: 60, NoDayLimit: true})
+	if got, want := b.Limits(), (Limits{PerMinute: 60, Burst: 60, NoDayLimit: true}); got != want {
+		t.Fatalf("limits = %+v, want %+v", got, want)
+	}
+	if b.Refund(epoch) {
+		t.Fatal("refund without a reservation succeeded")
+	}
+	now := epoch
+	for i := range MaxPerDay + 10 {
+		if ok, _ := b.Reserve(now); !ok {
+			t.Fatalf("reservation %d denied at the steady rate without a day limit", i)
+		}
+		now = now.Add(time.Second)
+	}
+	if len(b.st.sends) != 0 {
+		t.Fatalf("%d sends kept without a day limit", len(b.st.sends))
+	}
+	if len(b.Snapshot()) > 64 {
+		t.Fatalf("snapshot without a day limit is %d bytes", len(b.Snapshot()))
+	}
+	for range 60 {
+		b.Reserve(now)
+	}
+	if ok, at := b.Reserve(now); ok || !at.Equal(now.Add(time.Second)) {
+		t.Fatalf("over the minute limit: ok=%v retryAt=%v", ok, at)
+	}
+	if !b.Refund(now) {
+		t.Fatal("refund failed")
+	}
+	if ok, _ := b.Reserve(now); !ok {
+		t.Fatal("refunded reservation not available")
+	}
+}
+
+func TestRestoreAcrossLimitsTurnedOff(t *testing.T) {
+	dayOn := mustNew(t, Limits{PerMinute: 10, PerDay: 10})
+	for range 10 {
+		dayOn.Reserve(epoch)
+	}
+	dayOff := mustNew(t, Limits{PerMinute: 10, NoDayLimit: true})
+	if err := dayOff.Restore(dayOn.Snapshot()); err != nil {
+		t.Fatal(err)
+	}
+	if len(dayOff.st.sends) != 0 || dayOff.st.tokens != 0 {
+		t.Fatalf("restored without a day limit: tokens=%d sends=%d", dayOff.st.tokens, len(dayOff.st.sends))
+	}
+	minuteOff := mustNew(t, Limits{NoMinuteLimit: true, PerDay: 10})
+	minuteOff.Reserve(epoch)
+	again := mustNew(t, Limits{NoMinuteLimit: true, PerDay: 10})
+	if err := again.Restore(minuteOff.Snapshot()); err != nil {
+		t.Fatal(err)
+	}
+	if string(again.Snapshot()) != string(minuteOff.Snapshot()) {
+		t.Fatal("snapshot without a minute limit is not stable")
+	}
+	minuteOn := mustNew(t, Limits{PerMinute: 3, PerDay: 10})
+	if err := minuteOn.Restore(minuteOff.Snapshot()); err != nil {
+		t.Fatal(err)
+	}
+	granted := 0
+	for {
+		if ok, _ := minuteOn.Reserve(epoch); !ok {
+			break
+		}
+		granted++
+	}
+	if granted != 3 {
+		t.Fatalf("granted %d after restoring a state without a minute limit, want burst 3", granted)
 	}
 }
