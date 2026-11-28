@@ -58,14 +58,21 @@ type connection struct {
 	epoch  uint64
 	cli    *libgm.Client
 	gate   *ackGate
+	poll   *poller
 	google bool
 	ready  chan error
 	once   sync.Once
 }
 
+func (cn *connection) close() {
+	cn.gate.taint()
+	cn.poll.close()
+}
+
 type pairing struct {
 	epoch uint64
 	cli   *libgm.Client
+	poll  *poller
 }
 
 var _ engine.Client = (*Client)(nil)
@@ -91,10 +98,18 @@ func New(o Options) (*Client, error) {
 }
 
 func (c *Client) newLibgm(auth *libgm.AuthData) (*libgm.Client, *ackGate) {
-	gate := newAckGate(c.base)
+	return c.newLibgmPoller(auth, nil)
+}
+
+func (c *Client) newLibgmPoller(auth *libgm.AuthData, poll *poller) (*libgm.Client, *ackGate) {
+	gate := newAckGate(c.base, poll)
 	settings := c.settings
 	settings.TransportOverride = func(exhttp.ClientSettings) http.RoundTripper { return gate }
-	return libgm.NewClient(auth, nil, newLibgmLogger(c.log), settings), gate
+	cli := libgm.NewClient(auth, nil, newLibgmLogger(c.log), settings)
+	if poll != nil {
+		poll.cli = cli
+	}
+	return cli, gate
 }
 
 func (c *Client) Paired() bool {
@@ -153,8 +168,8 @@ func (c *Client) Connect(ctx context.Context, epoch uint64) error {
 	if settle > 0 && !wait(ctx, settle) {
 		return ctx.Err()
 	}
-	cn := &connection{epoch: epoch, google: auth.IsGoogleAccount(), ready: make(chan error, 1)}
-	cn.cli, cn.gate = c.newLibgm(auth)
+	cn := &connection{epoch: epoch, google: auth.IsGoogleAccount(), ready: make(chan error, 1), poll: newPoller(true)}
+	cn.cli, cn.gate = c.newLibgmPoller(auth, cn.poll)
 	cn.cli.SetEventHandler(func(evt any) { c.onLibgm(cn, evt) })
 	c.mu.Lock()
 	if c.conn != nil || c.auth != auth {
@@ -166,8 +181,15 @@ func (c *Client) Connect(ctx context.Context, epoch uint64) error {
 	if err := cn.cli.FetchConfig(ctx); err != nil {
 		c.log.Warn("fetching the web client configuration failed", slog.String("event", "config_failed"), slog.Any("error", err))
 	}
-	if err := cn.cli.Connect(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		c.drop(cn)
+		return err
+	}
+	if err := cn.poll.start(func() error { return cn.cli.Connect(ctx) }); err != nil {
+		c.drop(cn)
+		if errors.Is(err, errSuperseded) || ctx.Err() != nil || cn.poll.isClosed() {
+			return errors.Join(errSuperseded, ctx.Err())
+		}
 		return connectError(err)
 	}
 	timer := time.NewTimer(ConnectTimeout)
@@ -206,8 +228,7 @@ func (c *Client) drop(cn *connection) {
 		c.conn = nil
 	}
 	c.mu.Unlock()
-	cn.gate.taint()
-	cn.cli.Disconnect()
+	cn.close()
 }
 
 func (c *Client) Disconnect() {
@@ -216,8 +237,7 @@ func (c *Client) Disconnect() {
 	c.conn = nil
 	c.mu.Unlock()
 	if cn != nil {
-		cn.gate.taint()
-		cn.cli.Disconnect()
+		cn.close()
 	}
 }
 
@@ -321,13 +341,13 @@ func (c *Client) learn(cn *connection, found []string) {
 	c.emit(engine.SelfNumbers{Epoch: cn.epoch, Numbers: numbers})
 }
 
-func (c *Client) beginPairing(epoch uint64, cli *libgm.Client) (*pairing, error) {
+func (c *Client) beginPairing(epoch uint64, cli *libgm.Client, poll *poller) (*pairing, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.auth != nil {
 		return nil, engine.ErrAlreadyPaired
 	}
-	p := &pairing{epoch: epoch, cli: cli}
+	p := &pairing{epoch: epoch, cli: cli, poll: poll}
 	c.pair = p
 	return p, nil
 }
@@ -341,7 +361,7 @@ func (c *Client) commit(ctx context.Context, p *pairing, auth *libgm.AuthData) {
 		c.convs.reset()
 	}
 	c.mu.Unlock()
-	p.cli.Disconnect()
+	p.poll.close()
 	if ok {
 		c.emit(engine.SessionChanged{})
 		c.emit(engine.Paired{Epoch: p.epoch})
@@ -354,12 +374,13 @@ func (c *Client) abandon(p *pairing) {
 		c.pair = nil
 	}
 	c.mu.Unlock()
-	p.cli.Disconnect()
+	p.poll.close()
 }
 
 func (c *Client) PairQR(ctx context.Context, epoch uint64) (string, error) {
 	auth := libgm.NewAuthData()
-	cli, _ := c.newLibgm(auth)
+	poll := newPoller(false)
+	cli, _ := c.newLibgmPoller(auth, poll)
 	cli.SetEventHandler(func(any) {})
 	done := make(chan struct{}, 1)
 	callback := func(*gmproto.PairedData) {
@@ -369,7 +390,7 @@ func (c *Client) PairQR(ctx context.Context, epoch uint64) (string, error) {
 		}
 	}
 	cli.PairCallback.Store(&callback)
-	p, err := c.beginPairing(epoch, cli)
+	p, err := c.beginPairing(epoch, cli, poll)
 	if err != nil {
 		return "", err
 	}
@@ -412,9 +433,10 @@ func (c *Client) PairGoogle(ctx context.Context, epoch uint64, cookies map[strin
 	}
 	auth := libgm.NewAuthData()
 	auth.SetCookies(maps.Clone(cookies))
-	cli, _ := c.newLibgm(auth)
+	poll := newPoller(false)
+	cli, _ := c.newLibgmPoller(auth, poll)
 	cli.SetEventHandler(func(any) {})
-	p, err := c.beginPairing(epoch, cli)
+	p, err := c.beginPairing(epoch, cli, poll)
 	if err != nil {
 		return "", err
 	}

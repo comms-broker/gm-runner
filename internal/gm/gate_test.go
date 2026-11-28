@@ -49,7 +49,7 @@ func ack(t *testing.T, rt http.RoundTripper) error {
 func TestGateHoldsAcksWhileAChunkIsBeingHandled(t *testing.T) {
 	pr, pw := io.Pipe()
 	inner := &recordingTransport{body: pr}
-	gate := newAckGate(inner)
+	gate := newAckGate(inner, nil)
 	if err := ack(t, gate); err != nil {
 		t.Fatalf("an idle gate refused an ack: %v", err)
 	}
@@ -106,7 +106,7 @@ func TestGateHoldsAcksWhileAChunkIsBeingHandled(t *testing.T) {
 
 func TestGateClosingReleases(t *testing.T) {
 	pr, pw := io.Pipe()
-	gate := newAckGate(&recordingTransport{body: pr})
+	gate := newAckGate(&recordingTransport{body: pr}, nil)
 	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://example.invalid/ReceiveMessages", nil)
 	resp, err := gate.RoundTrip(req)
 	if err != nil {
@@ -128,7 +128,7 @@ func TestGateClosingReleases(t *testing.T) {
 
 func TestTaintedGateNeverAcks(t *testing.T) {
 	inner := &recordingTransport{}
-	gate := newAckGate(inner)
+	gate := newAckGate(inner, nil)
 	gate.taint()
 	if !gate.isTainted() {
 		t.Fatal("taint did not stick")
@@ -154,9 +154,29 @@ func (failingTransport) RoundTrip(*http.Request) (*http.Response, error) {
 }
 
 func TestGatePassesErrorsThrough(t *testing.T) {
-	gate := newAckGate(failingTransport{})
+	gate := newAckGate(failingTransport{}, nil)
 	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://example.invalid/ReceiveMessages", nil)
 	if _, err := gate.RoundTrip(req); err == nil {
 		t.Fatal("an inner error was swallowed")
+	}
+}
+
+func TestClosedPollerRefusesTraffic(t *testing.T) {
+	inner := &recordingTransport{}
+	p := newPoller(false)
+	gate := newAckGate(inner, p)
+	p.cli = nil
+	p.mu.Lock()
+	p.closed = true
+	p.phase = pollStarting
+	p.mu.Unlock()
+	for _, path := range []string{"/web/config", "/$rpc/x.Messaging/SendMessage", ackPath, refreshPath} {
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://example.invalid"+path, strings.NewReader("[]"))
+		if _, err := gate.RoundTrip(req); !errors.Is(err, errGateClosed) {
+			t.Fatalf("%s through a closed gate = %v", path, err)
+		}
+	}
+	if got := inner.seen(); len(got) != 0 {
+		t.Fatalf("a closed gate let %v through", got)
 	}
 }
