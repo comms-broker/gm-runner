@@ -605,7 +605,7 @@ func (e *Engine) learned(numbers []string, complete bool) {
 
 func (e *Engine) sinkRefused() {
 	s := &e.sv
-	if s.stopped || s.phase != connUp {
+	if s.stopped || s.phase == connNone {
 		return
 	}
 	e.log.Warn("delivery refused, reconnecting for redelivery", slog.String("event", "delivery_refused"))

@@ -758,6 +758,29 @@ func TestSinkRefusalRedials(t *testing.T) {
 	}
 }
 
+func TestSinkRefusalBeforeTheConnectReplyRedials(t *testing.T) {
+	h := newHarness(t, newMock(true, owner))
+	h.start(0)
+	call := h.c.nextConnect(t)
+	h.sink.setAccept(false)
+	if h.c.emit(engine.Message{Chat: chat(t, "1"), ID: "m1"}) {
+		t.Fatal("a refused message was reported as taken")
+	}
+	call.reply <- nil
+	h.flush()
+	if call.ctx.Err() == nil {
+		t.Fatal("the connection that refused a delivery was kept")
+	}
+	h.wait(engine.StateConnecting, "", true)
+	h.clock.WaitTimer(t, 2*time.Second)
+	h.sink.setAccept(true)
+	h.clock.Advance(2 * time.Second)
+	redial := h.connected()
+	if redial.epoch <= call.epoch {
+		t.Fatalf("redial epoch %d is not newer than %d", redial.epoch, call.epoch)
+	}
+}
+
 func TestStop(t *testing.T) {
 	h := newHarness(t, newMock(true, owner))
 	h.start(0)
