@@ -233,6 +233,9 @@ func (s *service) pair(stream grpc.ServerStreamingServer[runnerv1.PairResponse],
 			s.opts.Engine.CancelPair()
 			s.logPair(method, "stream_closed")
 			return status.FromContextError(ctx.Err()).Err()
+		case <-s.stopping.Done():
+			s.opts.Engine.CancelPair()
+			return s.finish(stream, method, pairOutcome{reason: runnerv1.PairRejection_PAIR_REJECTION_CANCELLED})
 		case <-timeout.C:
 			if st := s.opts.Engine.Status(); st.Paired {
 				return s.finish(stream, method, pairOutcome{succeeded: true, identity: st.Identity})

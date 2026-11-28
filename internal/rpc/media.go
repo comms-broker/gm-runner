@@ -22,6 +22,7 @@ var (
 	errMediaTooLarge = status.Error(codes.ResourceExhausted, "the attachment exceeds the size limit")
 	errMediaMismatch = status.Error(codes.DataLoss, "the attachment does not match its descriptor")
 	errMediaBusy     = status.Error(codes.ResourceExhausted, "another attachment fetch is running")
+	errDraining      = status.Error(codes.Unavailable, "the runner is shutting down")
 )
 
 func kindMatches(want runnerv1.MediaKind, got engine.MediaKind) bool {
@@ -69,6 +70,8 @@ func (s *service) FetchMedia(req *runnerv1.FetchMediaRequest, stream grpc.Server
 	defer closer.Close()
 	stop := context.AfterFunc(ctx, closer.Close)
 	defer stop()
+	stopOnDrain := context.AfterFunc(s.stopping, closer.Close)
+	defer stopOnDrain()
 	err = s.streamMedia(stream, closer, m, limit)
 	if err != nil {
 		s.opts.Logger.Info("media fetch ended", slog.String("event", "fetch_media"), slog.String("code", status.Code(err).String()))
@@ -141,6 +144,9 @@ func streamError(ctx context.Context, err error) error {
 func (s *service) mediaError(ctx context.Context, err error) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return status.FromContextError(ctxErr).Err()
+	}
+	if s.stopping.Err() != nil {
+		return errDraining
 	}
 	for _, gone := range s.opts.MediaGone {
 		if errors.Is(err, gone) {

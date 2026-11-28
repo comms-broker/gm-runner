@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -304,26 +305,97 @@ func TestPanicsBecomeInternal(t *testing.T) {
 }
 
 func TestShutdownForcesAfterTheDeadline(t *testing.T) {
-	h := newHarness(t, nil)
-	entered := make(chan struct{})
-	h.eng.pairQR = func(ctx context.Context) (string, error) {
-		close(entered)
-		<-ctx.Done()
-		return "", ctx.Err()
+	for name, mutate := range map[string]func(*rpc.Options){
+		"context deadline": nil,
+		"drain grace":      func(o *rpc.Options) { o.DrainGrace = 100 * time.Millisecond },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, mutate)
+			entered := make(chan struct{})
+			h.eng.logout = func(ctx context.Context) error {
+				close(entered)
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, err := h.client.Logout(testCtx(t), &runnerv1.LogoutRequest{})
+				done <- err
+			}()
+			<-entered
+			timeout := time.Minute
+			if mutate == nil {
+				timeout = 100 * time.Millisecond
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			start := time.Now()
+			h.server.Shutdown(ctx)
+			if time.Since(start) > 3*time.Second {
+				t.Fatal("Shutdown did not honour its deadline")
+			}
+			if err := <-done; err == nil {
+				t.Fatal("the call survived the shutdown")
+			}
+		})
 	}
-	stream, err := h.client.Pair(testCtx(t), &runnerv1.PairRequest{Method: runnerv1.PairMethod_PAIR_METHOD_QR, ExpectedNumber: testNumber})
+}
+
+func TestShutdownEndsLongLivedStreams(t *testing.T) {
+	h := newHarness(t, nil)
+	h.eng.pairQR = func(context.Context) (string, error) { return qrFirst, nil }
+	body := newBody(nil)
+	body.r = blocking{done: body.done}
+	h.eng.fetch = func(context.Context, engine.Media, engine.MediaLimits) (io.ReadCloser, error) { return body, nil }
+	pair, err := h.client.Pair(testCtx(t), qrRequest())
 	if err != nil {
 		t.Fatal(err)
 	}
-	<-entered
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	if r, err := pair.Recv(); err != nil || r.GetQr() == nil {
+		t.Fatalf("pair = %v, %v", r, err)
+	}
+	media, err := h.client.FetchMedia(testCtx(t), mediaRequest(t, 10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if part, err := media.Recv(); err != nil || part.GetHeader() == nil {
+		t.Fatalf("media = %v, %v", part, err)
+	}
+	watch, err := healthpb.NewHealthClient(h.conn).Watch(testCtx(t), &healthpb.HealthCheckRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := watch.Recv(); err != nil || r.GetStatus() != healthpb.HealthCheckResponse_SERVING {
+		t.Fatalf("watch = %v, %v", r, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	start := time.Now()
 	h.server.Shutdown(ctx)
-	if time.Since(start) > 3*time.Second {
-		t.Fatal("Shutdown did not honour its deadline")
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("Shutdown waited %v for long-lived streams", d)
 	}
-	if _, err := stream.Recv(); err == nil {
-		t.Fatal("the stream survived the shutdown")
+	got, err := recvAll(t, pair)
+	if err != nil || len(got) != 1 || got[0].GetRejected().GetReason() != runnerv1.PairRejection_PAIR_REJECTION_CANCELLED {
+		t.Fatalf("pair ended with %v, %v", got, err)
+	}
+	if h.eng.cancelCount() != 1 {
+		t.Fatal("the pairing was not cancelled")
+	}
+	if r := fetchAll(media); status.Code(r.err) != codes.Unavailable || r.trailer != nil {
+		t.Fatalf("media ended with %+v", r)
+	}
+	eventually(t, "the media body to be closed", body.closed.Load)
+	for {
+		r, err := watch.Recv()
+		if err != nil {
+			if status.Code(err) != codes.Unavailable {
+				t.Fatalf("watch ended with %v", err)
+			}
+			break
+		}
+		if r.GetStatus() != healthpb.HealthCheckResponse_NOT_SERVING {
+			t.Fatalf("watch = %v", r)
+		}
 	}
 }

@@ -26,6 +26,7 @@ const (
 	DefaultQRLifetime           = 30 * time.Second
 	DefaultEmojiLifetime        = engine.PairTimeout
 	DefaultPairTimeout          = engine.PairTimeout + 30*time.Second
+	DefaultDrainGrace           = 10 * time.Second
 )
 
 type Options struct {
@@ -45,12 +46,15 @@ type Options struct {
 	EmojiLifetime        time.Duration
 	PairTimeout          time.Duration
 	MaxConcurrentStreams uint32
+	DrainGrace           time.Duration
 	Now                  func() time.Time
 }
 
 type Server struct {
 	grpc   *grpc.Server
 	health *health.Server
+	drain  context.CancelFunc
+	grace  time.Duration
 }
 
 func New(o Options) (*Server, error) {
@@ -78,8 +82,8 @@ func New(o Options) (*Server, error) {
 	hs := health.NewServer()
 	hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
 	hs.SetServingStatus(runnerv1.RunnerService_ServiceDesc.ServiceName, healthpb.HealthCheckResponse_SERVING)
-	healthpb.RegisterHealthServer(gs, hs)
-	return &Server{grpc: gs, health: hs}, nil
+	healthpb.RegisterHealthServer(gs, drainingHealth{Server: hs, drain: svc.stopping})
+	return &Server{grpc: gs, health: hs, drain: svc.stopDrain, grace: svc.opts.DrainGrace}, nil
 }
 
 func (s *Server) Serve(l net.Listener) error {
@@ -92,6 +96,9 @@ func (s *Server) Serve(l net.Listener) error {
 
 func (s *Server) Shutdown(ctx context.Context) {
 	s.health.Shutdown()
+	s.drain()
+	ctx, cancel := context.WithTimeout(ctx, s.grace)
+	defer cancel()
 	done := make(chan struct{})
 	go func() {
 		s.grpc.GracefulStop()
@@ -104,6 +111,30 @@ func (s *Server) Shutdown(ctx context.Context) {
 		<-done
 	}
 }
+
+type drainingHealth struct {
+	*health.Server
+	drain context.Context
+}
+
+func (h drainingHealth) Watch(req *healthpb.HealthCheckRequest, stream grpc.ServerStreamingServer[healthpb.HealthCheckResponse]) error {
+	ctx, cancel := context.WithCancel(stream.Context())
+	defer cancel()
+	stop := context.AfterFunc(h.drain, cancel)
+	defer stop()
+	err := h.Server.Watch(req, drainingStream{ServerStreamingServer: stream, ctx: ctx})
+	if h.drain.Err() != nil {
+		return errDraining
+	}
+	return err
+}
+
+type drainingStream struct {
+	grpc.ServerStreamingServer[healthpb.HealthCheckResponse]
+	ctx context.Context
+}
+
+func (s drainingStream) Context() context.Context { return s.ctx }
 
 func newService(o Options) (*service, error) {
 	switch {
@@ -140,16 +171,22 @@ func newService(o Options) (*service, error) {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	return &service{opts: o, number: number, self: self.String()}, nil
+	if o.DrainGrace <= 0 {
+		o.DrainGrace = DefaultDrainGrace
+	}
+	drain, stop := context.WithCancel(context.Background())
+	return &service{opts: o, number: number, self: self.String(), stopping: drain, stopDrain: stop}, nil
 }
 
 type service struct {
 	runnerv1.UnimplementedRunnerServiceServer
-	opts     Options
-	number   string
-	self     string
-	sending  gate
-	fetching gate
+	opts      Options
+	number    string
+	self      string
+	sending   gate
+	fetching  gate
+	stopping  context.Context
+	stopDrain context.CancelFunc
 }
 
 func (s *service) status() *runnerv1.EngineStatus {
