@@ -272,7 +272,8 @@ func (c *Client) dispatch(cn *connection, evt any) {
 		c.onMessage(cn, e)
 		return
 	case *gmproto.Settings:
-		c.learn(cn, selfNumbersFromSettings(e))
+		numbers, complete := selfNumbersFromSettings(e)
+		c.learn(cn, numbers, complete)
 		return
 	case *gmproto.UserAlertEvent:
 		switch e.GetAlertType() {
@@ -312,7 +313,7 @@ func (c *Client) deliver(cn *connection, ev engine.Event) bool {
 
 func (c *Client) onConversation(cn *connection, conv *gmproto.Conversation) {
 	c.convs.put(conv.GetConversationID(), conv)
-	c.learn(cn, selfNumbersFromConversation(conv))
+	c.learn(cn, selfNumbersFromConversation(conv), false)
 	if ev, ok := convertConversation(conv); ok {
 		c.deliver(cn, ev)
 	}
@@ -353,21 +354,21 @@ func (c *Client) onMessage(cn *connection, m *libgm.WrappedMessage) {
 	}
 }
 
-func (c *Client) learn(cn *connection, found []string) {
+func (c *Client) learn(cn *connection, found []string, complete bool) {
 	if len(found) == 0 {
 		return
 	}
 	c.mu.Lock()
 	merged, changed := mergeNumbers(c.numbers, found)
-	if c.auth != nil {
+	changed = changed && c.auth != nil
+	if changed {
 		c.numbers = merged
 	}
-	numbers := slices.Clone(c.numbers)
 	c.mu.Unlock()
 	if changed {
 		c.emit(engine.SessionChanged{})
 	}
-	c.emit(engine.SelfNumbers{Epoch: cn.epoch, Numbers: numbers})
+	c.emit(engine.SelfNumbers{Epoch: cn.epoch, Numbers: slices.Clone(found), Complete: complete})
 }
 
 func (c *Client) beginPairing(epoch uint64, cli *libgm.Client, poll *poller) (*pairing, error) {

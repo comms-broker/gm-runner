@@ -226,7 +226,7 @@ func (c *Client) play(ctx context.Context, conn *connection) {
 	defer close(conn.done)
 	if !c.script.NumbersUnknown {
 		c.learn()
-		c.emit(engine.SelfNumbers{Epoch: conn.epoch, Numbers: []string{c.account}})
+		c.emit(engine.SelfNumbers{Epoch: conn.epoch, Numbers: []string{c.account}, Complete: true})
 	}
 	for {
 		if !pause(ctx, c.interval()) || !c.current(conn) {

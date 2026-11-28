@@ -281,8 +281,11 @@ func TestConnectOpensAndClassifies(t *testing.T) {
 	if len(got) < 4 || got[0] != (engine.PhoneUnreachable{Epoch: 3}) || got[1] != (engine.SessionChanged{}) || got[3] != (engine.Disconnected{Epoch: 3}) {
 		t.Fatalf("events = %+v", got)
 	}
-	if sn, ok := got[2].(engine.SelfNumbers); !ok || len(sn.Numbers) != 2 || sn.Epoch != 3 {
+	if sn, ok := got[2].(engine.SelfNumbers); !ok || len(sn.Numbers) != 1 || !sn.Complete || sn.Epoch != 3 {
 		t.Fatalf("self numbers = %+v", got[2])
+	}
+	if n := c.Numbers(); len(n) != 2 {
+		t.Fatalf("stored numbers = %v, want both", n)
 	}
 	if !cn.gate.isTainted() {
 		t.Fatal("a failed connection kept acknowledging")

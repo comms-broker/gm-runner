@@ -156,9 +156,16 @@ func TestSelfNumbers(t *testing.T) {
 		{SIMData: &gmproto.SIMData{FormattedPhoneNumber: "(555) 010-0012"}},
 		{SIMData: nil},
 	}}
-	got := selfNumbersFromSettings(settings)
-	if len(got) != 2 || got[0] != selfNumber || got[1] != "+15550100011" {
-		t.Fatalf("selfNumbersFromSettings = %v", got)
+	got, complete := selfNumbersFromSettings(settings)
+	if len(got) != 2 || got[0] != selfNumber || got[1] != "+15550100011" || complete {
+		t.Fatalf("selfNumbersFromSettings = %v, %v", got, complete)
+	}
+	got, complete = selfNumbersFromSettings(&gmproto.Settings{SIMCards: settings.SIMCards[:2]})
+	if len(got) != 2 || !complete {
+		t.Fatalf("two numbered SIMs = %v, complete %v", got, complete)
+	}
+	if got, complete = selfNumbersFromSettings(&gmproto.Settings{}); len(got) != 0 || complete {
+		t.Fatalf("no SIM data = %v, complete %v", got, complete)
 	}
 }
 

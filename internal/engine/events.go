@@ -100,8 +100,9 @@ type (
 	Outdated         struct{ Epoch uint64 }
 	ConnectFailure   struct{ Epoch uint64 }
 	SelfNumbers      struct {
-		Epoch   uint64
-		Numbers []string
+		Epoch    uint64
+		Numbers  []string
+		Complete bool
 	}
 	PairingQR struct {
 		Epoch   uint64

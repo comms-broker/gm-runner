@@ -131,14 +131,13 @@ func TestRestartBudget(t *testing.T) {
 		h.wait(engine.StateUnpaired, "", false)
 		h.c.noConnect(t)
 	})
-	t.Run("owner check takes precedence", func(t *testing.T) {
+	t.Run("stored numbers without the owner wait like any session", func(t *testing.T) {
 		h := newHarness(t, newMock(true, other))
 		h.start(engine.MaxRecentStarts + 10)
-		h.notes.WaitFor(t, enginetest.Note{Kind: "rejected", Reason: engine.RejectOwnerMismatch})
-		h.wait(engine.StateUnpaired, "", false)
+		h.wait(engine.StateDisconnected, engine.ReasonRestartBudget, true)
 		h.c.noConnect(t)
-		if _, _, logouts := h.c.counts(); logouts != 1 {
-			t.Fatalf("logouts = %d, want 1", logouts)
+		if _, _, logouts := h.c.counts(); logouts != 0 {
+			t.Fatalf("logouts = %d, want 0", logouts)
 		}
 	})
 }
@@ -326,7 +325,7 @@ func TestOwnerMismatchAfterPairing(t *testing.T) {
 	if h.sink.count() != 0 {
 		t.Fatal("a message reached the sink while the owner check was pending")
 	}
-	c.emit(engine.SelfNumbers{Epoch: call.epoch, Numbers: []string{other}})
+	c.emit(engine.SelfNumbers{Epoch: call.epoch, Numbers: []string{other}, Complete: true})
 	h.notes.WaitFor(t, enginetest.Note{Kind: "rejected", Reason: engine.RejectOwnerMismatch})
 	h.wait(engine.StateDisconnected, engine.ReasonOwnerMismatch, true)
 	h.notes.WaitFor(t, enginetest.Note{Kind: "logout_failed", Attempt: 1})
@@ -403,12 +402,18 @@ func TestOwnerVerifiedRedialsAfterRefusals(t *testing.T) {
 }
 
 func TestStoredSessionOwnerCheck(t *testing.T) {
-	t.Run("mismatch never connects", func(t *testing.T) {
+	t.Run("stored numbers without the owner stay pending until the SIM data", func(t *testing.T) {
 		h := newHarness(t, newMock(true, other))
 		h.start(0)
+		call := h.c.nextConnect(t)
+		call.reply <- nil
+		h.wait(engine.StateConnecting, "", true)
+		if h.c.emit(engine.Message{Chat: chat(t, "1"), ID: "m1"}) {
+			t.Fatal("a message was taken with an unverified stored session")
+		}
+		h.c.emit(engine.SelfNumbers{Epoch: call.epoch, Numbers: []string{other}, Complete: true})
 		h.notes.WaitFor(t, enginetest.Note{Kind: "rejected", Reason: engine.RejectOwnerMismatch})
 		h.wait(engine.StateUnpaired, "", false)
-		h.c.noConnect(t)
 	})
 	t.Run("unknown numbers fail closed after the window", func(t *testing.T) {
 		h := newHarness(t, newMock(true))
@@ -428,6 +433,11 @@ func TestStoredSessionOwnerCheck(t *testing.T) {
 		h.start(0)
 		call := h.connected()
 		h.c.emit(engine.SelfNumbers{Epoch: call.epoch, Numbers: []string{other}})
+		h.flush()
+		if st := h.e.Status(); st.State != engine.StateConnected {
+			t.Fatalf("a partial set without the owner changed the status to %+v", st)
+		}
+		h.c.emit(engine.SelfNumbers{Epoch: call.epoch, Numbers: []string{other}, Complete: true})
 		h.notes.WaitFor(t, enginetest.Note{Kind: "rejected", Reason: engine.RejectOwnerMismatch})
 		h.wait(engine.StateUnpaired, "", false)
 	})
@@ -439,8 +449,49 @@ func TestStoredSessionOwnerCheck(t *testing.T) {
 		h.c.emit(engine.Disconnected{Epoch: call.epoch})
 		h.clock.WaitTimer(t, 2*time.Second)
 		h.clock.Advance(2 * time.Second)
-		h.notes.WaitFor(t, enginetest.Note{Kind: "rejected", Reason: engine.RejectOwnerMismatch})
-		h.c.noConnect(t)
+		redial := h.c.nextConnect(t)
+		redial.reply <- nil
+		h.wait(engine.StateConnecting, "", true)
+		if h.c.emit(engine.Message{Chat: chat(t, "1"), ID: "m1"}) {
+			t.Fatal("a message was taken after the stored numbers lost the owner")
+		}
+		h.clock.WaitTimer(t, engine.OwnerCheckWindow)
+		h.clock.Advance(engine.OwnerCheckWindow)
+		h.notes.WaitFor(t, enginetest.Note{Kind: "rejected", Reason: engine.RejectOwnerUnknown})
+	})
+	t.Run("a partial set without the owner waits for more", func(t *testing.T) {
+		c := newMock(false)
+		h := newHarness(t, c)
+		h.start(0)
+		epoch := pairQR(t, h)
+		c.setPaired(true)
+		c.emit(engine.Paired{Epoch: epoch})
+		call := c.nextConnect(t)
+		call.reply <- nil
+		c.emit(engine.SelfNumbers{Epoch: call.epoch, Numbers: []string{other}})
+		h.flush()
+		if st := h.e.Status(); st.State != engine.StateConnecting || h.notes.Count("rejected") != 0 {
+			t.Fatalf("a partial set rejected the owner: %+v", st)
+		}
+		c.setPaired(true, other, owner)
+		c.emit(engine.SelfNumbers{Epoch: call.epoch, Numbers: []string{other, owner}, Complete: true})
+		h.notes.WaitFor(t, enginetest.Note{Kind: "paired"})
+		h.wait(engine.StateConnected, "", true)
+	})
+	t.Run("a partial set without the owner fails closed when the window ends", func(t *testing.T) {
+		c := newMock(false)
+		h := newHarness(t, c)
+		h.start(0)
+		epoch := pairQR(t, h)
+		c.setPaired(true)
+		c.emit(engine.Paired{Epoch: epoch})
+		call := c.nextConnect(t)
+		call.reply <- nil
+		c.emit(engine.SelfNumbers{Epoch: call.epoch, Numbers: []string{other}})
+		h.clock.WaitTimer(t, engine.OwnerCheckWindow)
+		h.clock.Advance(engine.OwnerCheckWindow)
+		h.notes.WaitFor(t, enginetest.Note{Kind: "rejected", Reason: engine.RejectOwnerUnknown})
+		h.wait(engine.StateUnpaired, "", false)
 	})
 }
 
@@ -741,6 +792,9 @@ func TestStopDuringOwnerLogout(t *testing.T) {
 	c.logoutErrs = []error{errTransient, errTransient, errTransient}
 	h := newHarness(t, c)
 	h.start(0)
+	call := c.nextConnect(t)
+	call.reply <- nil
+	c.emit(engine.SelfNumbers{Epoch: call.epoch, Numbers: []string{other}, Complete: true})
 	h.notes.WaitFor(t, enginetest.Note{Kind: "logout_failed", Attempt: 1})
 	h.e.Stop()
 	h.clock.Advance(time.Hour)

@@ -91,12 +91,6 @@ func (e *Engine) begin(base context.Context, stopBase context.CancelFunc, unsub 
 	}
 	s.base, s.stopBase, s.unsub = base, stopBase, unsub
 	paired := e.clientPaired()
-	if paired {
-		if numbers := e.clientNumbers(); len(numbers) > 0 && !slices.Contains(numbers, e.owner) {
-			e.rejectOwner(RejectOwnerMismatch)
-			return true
-		}
-	}
 	switch {
 	case recentStarts > MaxRecentStarts:
 		s.budget = true
@@ -248,14 +242,12 @@ func (e *Engine) dial() {
 		e.setState(StateUnpaired, ReasonNone)
 		return
 	}
-	numbers := e.clientNumbers()
 	switch {
-	case len(numbers) > 0 && !slices.Contains(numbers, e.owner):
-		e.rejectOwner(RejectOwnerMismatch)
-		return
-	case len(numbers) > 0 && s.owner != ownerVerified:
-		e.verifyOwner()
-	case len(numbers) == 0 && s.owner == ownerNone:
+	case slices.Contains(e.clientNumbers(), e.owner):
+		if s.owner != ownerVerified {
+			e.verifyOwner()
+		}
+	case s.owner != ownerPending:
 		s.owner = ownerPending
 		e.admit.close()
 	}
@@ -466,7 +458,7 @@ func (e *Engine) handle(ev Event) {
 		e.permanentFor(ev.Epoch, ReasonConnectFailure)
 	case SelfNumbers:
 		if ev.Epoch == s.connEpoch && s.phase != connNone {
-			e.learned(ev.Numbers)
+			e.learned(ev.Numbers, ev.Complete)
 		}
 	case Paired:
 		e.paired0(ev)
@@ -496,20 +488,16 @@ func (e *Engine) permanentFor(epoch uint64, reason Reason) {
 	}
 }
 
-func (e *Engine) learned(numbers []string) {
+func (e *Engine) learned(numbers []string, complete bool) {
 	s := &e.sv
-	if len(numbers) == 0 {
-		return
-	}
-	if !slices.Contains(numbers, e.owner) {
-		if s.owner == ownerPending || s.owner == ownerVerified {
-			e.rejectOwner(RejectOwnerMismatch)
+	switch {
+	case slices.Contains(numbers, e.owner):
+		if s.owner == ownerPending {
+			e.verifyOwner()
+			e.settle()
 		}
-		return
-	}
-	if s.owner == ownerPending {
-		e.verifyOwner()
-		e.settle()
+	case complete && (s.owner == ownerPending || s.owner == ownerVerified):
+		e.rejectOwner(RejectOwnerMismatch)
 	}
 }
 
@@ -600,19 +588,10 @@ func (e *Engine) paired0(ev Paired) {
 	p.cancel()
 	s.pairing = nil
 	s.failures, s.budget = 0, false
-	numbers := ev.Numbers
-	if len(numbers) == 0 {
-		numbers = e.clientNumbers()
-	}
-	switch {
-	case len(numbers) > 0 && !slices.Contains(numbers, e.owner):
-		e.rejectOwner(RejectOwnerMismatch)
-		return
-	case len(numbers) > 0:
-		s.justPaired = true
+	s.justPaired = true
+	if slices.Contains(ev.Numbers, e.owner) || slices.Contains(e.clientNumbers(), e.owner) {
 		e.verifyOwner()
-	default:
-		s.justPaired = true
+	} else {
 		s.owner = ownerPending
 		e.admit.close()
 		e.armOwnerTimer()

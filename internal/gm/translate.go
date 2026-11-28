@@ -104,17 +104,17 @@ func selfNumbersFromConversation(c *gmproto.Conversation) []string {
 	return out
 }
 
-func selfNumbersFromSettings(s *gmproto.Settings) []string {
-	var out []string
-	for _, sim := range s.GetSIMCards() {
+func selfNumbersFromSettings(s *gmproto.Settings) (numbers []string, complete bool) {
+	sims := s.GetSIMCards()
+	for _, sim := range sims {
 		for _, raw := range []string{sim.GetSIMData().GetInternationalPhoneNumber(), sim.GetSIMData().GetFormattedPhoneNumber()} {
 			if e164, ok := engine.NormalizeE164(raw); ok {
-				out = append(out, e164)
+				numbers = append(numbers, e164)
 				break
 			}
 		}
 	}
-	return out
+	return numbers, len(sims) > 0 && len(numbers) == len(sims)
 }
 
 type senderInfo struct {
