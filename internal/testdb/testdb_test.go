@@ -3,6 +3,9 @@ package testdb
 import (
 	"context"
 	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -21,25 +24,41 @@ func TestNewAccount(t *testing.T) {
 		t.Fatalf("malformed ids %q %q", a.TenantID, a.AccountID)
 	}
 	var channel, number string
-	if err := a.Superuser.QueryRow(ctx, "SELECT channel, expected_number FROM accounts WHERE id = $1 AND tenant_id = $2", a.AccountID, a.TenantID).Scan(&channel, &number); err != nil {
+	var wrapped []byte
+	if err := a.Superuser.QueryRow(ctx, "SELECT channel, expected_number, wrapped_key FROM accounts WHERE id = $1 AND tenant_id = $2", a.AccountID, a.TenantID).Scan(&channel, &number, &wrapped); err != nil {
 		t.Fatal(err)
 	}
-	if channel != DefaultChannel || number != DefaultNumber {
-		t.Fatal("default seed wrote unexpected values")
+	if channel != DefaultChannel || number != DefaultNumber || len(wrapped) != wrappedKeySize {
+		t.Fatal("the fixture account has unexpected values")
 	}
+	assertBoundLogin(t, a)
+}
+
+func assertBoundLogin(t *testing.T, a *Account) {
+	t.Helper()
+	ctx := context.Background()
 	conn, err := pgx.Connect(ctx, a.DSN)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close(ctx)
-	var user string
+	var user, tenant, account string
 	var super, bypass, member bool
-	if err := conn.QueryRow(ctx, `SELECT current_user, r.rolsuper, r.rolbypassrls, pg_has_role(current_user, 'cb_runner', 'USAGE')
-		FROM pg_roles r WHERE r.rolname = current_user`).Scan(&user, &super, &bypass, &member); err != nil {
+	var limit int
+	if err := conn.QueryRow(ctx, `SELECT current_user, r.rolsuper, r.rolbypassrls, r.rolconnlimit, pg_has_role(current_user, 'cb_runner', 'USAGE'),
+		cb_runner_tenant(), cb_runner_account()
+		FROM pg_roles r WHERE r.rolname = current_user`).Scan(&user, &super, &bypass, &limit, &member, &tenant, &account); err != nil {
 		t.Fatal(err)
 	}
-	if user != a.Role || super || bypass || !member {
-		t.Fatalf("runner role: user=%s super=%v bypass=%v member=%v", user, super, bypass, member)
+	if user != a.Role || super || bypass || !member || limit != RoleConnLimit || tenant != a.TenantID || account != a.AccountID {
+		t.Fatalf("runner login: user=%s super=%v bypass=%v member=%v limit=%d bound=%v", user, super, bypass, member, limit, tenant == a.TenantID && account == a.AccountID)
+	}
+	var visible int
+	if err := conn.QueryRow(ctx, "SELECT count(*) FROM accounts").Scan(&visible); err != nil {
+		t.Fatal(err)
+	}
+	if visible != 1 {
+		t.Fatalf("the login sees %d accounts", visible)
 	}
 }
 
@@ -52,21 +71,80 @@ func TestNewAccountSharesTenant(t *testing.T) {
 	}
 }
 
-func TestCustomSeed(t *testing.T) {
+func TestMigrationsMode(t *testing.T) {
 	t.Parallel()
-	var calls atomic.Int32
-	a := NewAccount(t, Options{Seed: func(ctx context.Context, su *pgx.Conn, tenantID, accountID string) error {
-		calls.Add(1)
-		_, err := su.Exec(ctx, "INSERT INTO accounts (id, tenant_id, channel, expected_number, wrapped_key, sandbox) VALUES ($1, $2, 'gm', '15550109999', '\\x00', true)", accountID, tenantID)
-		return err
-	}})
-	var sandbox bool
-	if err := a.Superuser.QueryRow(context.Background(), "SELECT sandbox FROM accounts WHERE id = $1", a.AccountID).Scan(&sandbox); err != nil {
+	c := get(t)
+	ctx := context.Background()
+	dsn := newDatabase(t, c)
+
+	dir := t.TempDir()
+	fixture, err := os.ReadFile(FixturePath())
+	if err != nil {
 		t.Fatal(err)
 	}
-	if calls.Load() != 1 || !sandbox {
-		t.Fatal("custom seed not used")
+	wrapped := "-- +goose Up\n-- +goose StatementBegin\n" + string(fixture) + "\n-- +goose StatementEnd\n"
+	provisionSQL, err := os.ReadFile("testdata/provision.sql")
+	if err != nil {
+		t.Fatal(err)
 	}
+	for name, body := range map[string][]byte{"00001_fixture.sql": []byte(wrapped), "00002_provision.sql": provisionSQL} {
+		if err := os.WriteFile(filepath.Join(dir, name), body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := createSchema(ctx, dsn, dir); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls atomic.Int32
+	d := database{superDSN: dsn, migrations: true}
+	a := d.newAccount(t, Options{Seed: func(ctx context.Context, su *pgx.Conn, tenantID, accountID string) error {
+		calls.Add(1)
+		if _, err := su.Exec(ctx, "INSERT INTO tenants (id) VALUES ($1)", tenantID); err != nil {
+			return err
+		}
+		_, err := su.Exec(ctx, "INSERT INTO accounts (id, tenant_id, channel, expected_number, wrapped_key, sandbox) VALUES ($1, $2, 'gm', '15550109999', $3, true)",
+			accountID, tenantID, make([]byte, 32))
+		return err
+	}})
+	if calls.Load() != 1 || !strings.HasPrefix(a.Role, "cbm_") {
+		t.Fatalf("custom seed calls %d, role %q", calls.Load(), a.Role)
+	}
+	assertBoundLogin(t, a)
+
+	b := d.newAccount(t)
+	var sandbox bool
+	if err := b.Superuser.QueryRow(ctx, "SELECT sandbox FROM accounts WHERE id = $1", b.AccountID).Scan(&sandbox); err != nil {
+		t.Fatal(err)
+	}
+	if sandbox {
+		t.Fatal("default seed not used")
+	}
+	assertBoundLogin(t, b)
+}
+
+func newDatabase(t *testing.T, c *cluster) string {
+	t.Helper()
+	ctx := context.Background()
+	super, err := pgx.Connect(ctx, c.db.superDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer super.Close(ctx)
+	h, err := randomHex(6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := "db_" + h
+	if _, err := super.Exec(ctx, "CREATE DATABASE "+name); err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(c.db.superDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Path = "/" + name
+	return u.String()
 }
 
 func TestSchemaFacts(t *testing.T) {
@@ -94,6 +172,10 @@ func TestSchemaFacts(t *testing.T) {
 		{"SELECT has_table_privilege('cb_runner', 'device_store', 'SELECT, INSERT, UPDATE, DELETE')", true},
 		{"SELECT has_table_privilege('cb_runner', 'device_store', 'TRUNCATE')", false},
 		{"SELECT has_function_privilege('cb_runner', 'inbox_backlog(text)', 'EXECUTE')", true},
+		{"SELECT has_function_privilege('cb_runner', 'cb_runner_lease(text)', 'EXECUTE')", true},
+		{"SELECT has_function_privilege('cb_runner', 'cb_runner_release(text)', 'EXECUTE')", true},
+		{"SELECT has_function_privilege('cb_runner', 'pg_advisory_xact_lock(bigint)', 'EXECUTE')", false},
+		{"SELECT has_function_privilege('cb_runner', 'pg_notify(text, text)', 'EXECUTE')", false},
 		{"SELECT prosecdef FROM pg_proc WHERE proname = 'inbox_backlog'", true},
 	}
 	for _, c := range checks {
@@ -156,7 +238,7 @@ func TestApplyGooseDirectory(t *testing.T) {
 	t.Parallel()
 	c := get(t)
 	ctx := context.Background()
-	super, err := pgx.Connect(ctx, c.superDSN)
+	super, err := pgx.Connect(ctx, c.db.superDSN)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +251,7 @@ func TestApplyGooseDirectory(t *testing.T) {
 	if _, err := super.Exec(ctx, "CREATE DATABASE "+db); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := pgx.ParseConfig(c.superDSN)
+	cfg, err := pgx.ParseConfig(c.db.superDSN)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +285,7 @@ func TestApplyRollsBackFailedMigration(t *testing.T) {
 	t.Parallel()
 	c := get(t)
 	ctx := context.Background()
-	conn, err := pgx.Connect(ctx, c.superDSN)
+	conn, err := pgx.Connect(ctx, c.db.superDSN)
 	if err != nil {
 		t.Fatal(err)
 	}

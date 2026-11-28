@@ -4,12 +4,13 @@ package testdb
 import (
 	"context"
 	"crypto/rand"
-	_ "embed"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -19,17 +20,16 @@ import (
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
 )
 
-//go:embed schema.sql
-var schemaSQL string
-
 const (
 	Image            = "postgres:16-alpine"
 	RunnerRole       = "cb_runner"
 	MigrationsEnv    = "CB_TEST_MIGRATIONS"
 	DefaultChannel   = "gm"
 	DefaultNumber    = "15550100123"
+	RoleConnLimit    = 4
 	startTimeout     = 3 * time.Minute
 	operationTimeout = time.Minute
+	wrappedKeySize   = 184
 )
 
 type SeedFunc func(ctx context.Context, superuser *pgx.Conn, tenantID, accountID string) error
@@ -48,9 +48,14 @@ type Account struct {
 	Superuser    *pgx.Conn
 }
 
+type database struct {
+	superDSN   string
+	migrations bool
+}
+
 type cluster struct {
 	container *postgres.PostgresContainer
-	superDSN  string
+	db        database
 }
 
 var (
@@ -67,6 +72,11 @@ func Main(m *testing.M) {
 		cancel()
 	}
 	os.Exit(code)
+}
+
+func FixturePath() string {
+	_, file, _, _ := runtime.Caller(0)
+	return filepath.Join(filepath.Dir(file), "..", "..", "proto", "sql", "runner_fixture.sql")
 }
 
 func get(t testing.TB) *cluster {
@@ -100,34 +110,41 @@ func start() (*cluster, error) {
 		return nil, fmt.Errorf("start %s: %w", Image, err)
 	}
 	cl := &cluster{container: c}
-	cl.superDSN, err = c.ConnectionString(ctx, "sslmode=disable")
+	cl.db.superDSN, err = c.ConnectionString(ctx, "sslmode=disable")
 	if err != nil {
 		_ = testcontainers.TerminateContainer(c)
 		return nil, err
 	}
-	if err := cl.createSchema(ctx); err != nil {
+	cl.db.migrations = os.Getenv(MigrationsEnv) != ""
+	if err := createSchema(ctx, cl.db.superDSN, os.Getenv(MigrationsEnv)); err != nil {
 		_ = testcontainers.TerminateContainer(c)
 		return nil, err
 	}
 	return cl, nil
 }
 
-func (c *cluster) createSchema(ctx context.Context) error {
-	conn, err := pgx.Connect(ctx, c.superDSN)
+func createSchema(ctx context.Context, superDSN, migrationsDir string) error {
+	conn, err := pgx.Connect(ctx, superDSN)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = conn.Close(context.Background()) }()
-	if dir := os.Getenv(MigrationsEnv); dir != "" {
-		migrations, err := loadMigrations(dir)
+	if migrationsDir != "" {
+		migrations, err := loadMigrations(migrationsDir)
 		if err != nil {
 			return fmt.Errorf("%s: %w", MigrationsEnv, err)
 		}
 		if err := applyMigrations(ctx, conn, migrations); err != nil {
 			return err
 		}
-	} else if _, err := conn.PgConn().Exec(ctx, schemaSQL).ReadAll(); err != nil {
-		return fmt.Errorf("schema fixture: %w", err)
+	} else {
+		fixture, err := os.ReadFile(FixturePath())
+		if err != nil {
+			return fmt.Errorf("schema fixture: %w", err)
+		}
+		if _, err := conn.PgConn().Exec(ctx, string(fixture)).ReadAll(); err != nil {
+			return fmt.Errorf("schema fixture: %w", err)
+		}
 	}
 	var canLogin, bypass bool
 	err = conn.QueryRow(ctx, "SELECT rolcanlogin, rolbypassrls FROM pg_roles WHERE rolname = $1", RunnerRole).Scan(&canLogin, &bypass)
@@ -144,11 +161,14 @@ func (c *cluster) createSchema(ctx context.Context) error {
 }
 
 func DefaultSeed(ctx context.Context, superuser *pgx.Conn, tenantID, accountID string) error {
-	wrapped := make([]byte, 184)
-	if _, err := rand.Read(wrapped); err != nil {
+	wrapped, err := randomBytes(wrappedKeySize)
+	if err != nil {
 		return err
 	}
-	_, err := superuser.Exec(ctx,
+	if _, err := superuser.Exec(ctx, "INSERT INTO tenants (id) VALUES ($1) ON CONFLICT DO NOTHING", tenantID); err != nil {
+		return err
+	}
+	_, err = superuser.Exec(ctx,
 		"INSERT INTO accounts (id, tenant_id, channel, expected_number, wrapped_key, sandbox) VALUES ($1, $2, $3, $4, $5, false)",
 		accountID, tenantID, DefaultChannel, DefaultNumber, wrapped)
 	return err
@@ -172,7 +192,13 @@ func NewAccountID(t testing.TB) string {
 	return "acc_" + h
 }
 
+// NewAccount creates the account with cb_fixture_account, or with Options.Seed and cb_runner_login_provision under CB_TEST_MIGRATIONS.
 func NewAccount(t testing.TB, opts ...Options) *Account {
+	t.Helper()
+	return get(t).db.newAccount(t, opts...)
+}
+
+func (d database) newAccount(t testing.TB, opts ...Options) *Account {
 	t.Helper()
 	if len(opts) > 1 {
 		t.Fatal("testdb: at most one Options value")
@@ -181,40 +207,36 @@ func NewAccount(t testing.TB, opts ...Options) *Account {
 	if len(opts) == 1 {
 		o = opts[0]
 	}
-	c := get(t)
+	if o.Seed != nil && !d.migrations {
+		t.Fatalf("testdb: Options.Seed applies only with %s", MigrationsEnv)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), operationTimeout)
 	defer cancel()
 
-	a := &Account{TenantID: o.TenantID, AccountID: NewAccountID(t), SuperuserDSN: c.superDSN}
+	a := &Account{TenantID: o.TenantID, AccountID: NewAccountID(t), SuperuserDSN: d.superDSN}
 	if a.TenantID == "" {
 		a.TenantID = NewTenantID(t)
 	}
-	super, err := pgx.Connect(ctx, c.superDSN)
+	super, err := pgx.Connect(ctx, d.superDSN)
 	if err != nil {
 		t.Fatalf("testdb: connect as superuser: %v", err)
 	}
 	t.Cleanup(func() { _ = super.Close(context.Background()) })
 	a.Superuser = super
 
-	seed := o.Seed
-	if seed == nil {
-		seed = DefaultSeed
-	}
-	if err := seed(ctx, super, a.TenantID, a.AccountID); err != nil {
-		t.Fatalf("testdb: seed: %v", err)
-	}
-
 	pw, err := randomHex(16)
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.Role = "cbr_" + a.AccountID[len("acc_"):]
-	create := fmt.Sprintf("CREATE ROLE %s LOGIN NOBYPASSRLS PASSWORD '%s' IN ROLE %s",
-		pgx.Identifier{a.Role}.Sanitize(), pw, pgx.Identifier{RunnerRole}.Sanitize())
-	if _, err := super.Exec(ctx, create); err != nil {
-		t.Fatalf("testdb: create login role: %v", err)
+	if d.migrations {
+		a.Role, err = provision(ctx, super, o.Seed, a.TenantID, a.AccountID, pw)
+	} else {
+		a.Role, err = fixtureAccount(ctx, super, a.TenantID, a.AccountID, pw)
 	}
-	u, err := url.Parse(c.superDSN)
+	if err != nil {
+		t.Fatalf("testdb: create account: %v", err)
+	}
+	u, err := url.Parse(d.superDSN)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,9 +245,44 @@ func NewAccount(t testing.TB, opts ...Options) *Account {
 	return a
 }
 
-func randomHex(n int) (string, error) {
+func fixtureAccount(ctx context.Context, super *pgx.Conn, tenantID, accountID, password string) (string, error) {
+	wrapped, err := randomBytes(wrappedKeySize)
+	if err != nil {
+		return "", err
+	}
+	var role string
+	err = super.QueryRow(ctx,
+		"SELECT cb_fixture_account($1, $2, $3, $4, p_channel => $5, p_expected_number => $6, p_wrapped_key => $7)",
+		tenantID, accountID, "cbr_"+accountID[len("acc_"):], password, DefaultChannel, DefaultNumber, wrapped).Scan(&role)
+	return role, err
+}
+
+func provision(ctx context.Context, super *pgx.Conn, seed SeedFunc, tenantID, accountID, password string) (string, error) {
+	if seed == nil {
+		seed = DefaultSeed
+	}
+	if err := seed(ctx, super, tenantID, accountID); err != nil {
+		return "", fmt.Errorf("seed: %w", err)
+	}
+	if _, err := super.Exec(ctx, "SELECT cb_runner_login_provision($1, $2)", accountID, password); err != nil {
+		return "", fmt.Errorf("provision the login: %w", err)
+	}
+	var role string
+	err := super.QueryRow(ctx, "SELECT role_name FROM runner_logins WHERE account_id = $1", accountID).Scan(&role)
+	return role, err
+}
+
+func randomBytes(n int) ([]byte, error) {
 	b := make([]byte, n)
 	if _, err := rand.Read(b); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+func randomHex(n int) (string, error) {
+	b, err := randomBytes(n)
+	if err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(b), nil
