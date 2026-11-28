@@ -44,9 +44,10 @@ func (s *sessionSaver) SessionChanged() {
 func (s *sessionSaver) save(parent context.Context, wipeWhenGone bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.fence.check(); err != nil {
-		return err
-	}
+	return s.fence.do(func() error { return s.write(parent, wipeWhenGone) })
+}
+
+func (s *sessionSaver) write(parent context.Context, wipeWhenGone bool) error {
 	ctx, cancel := context.WithTimeout(parent, persistTimeout)
 	defer cancel()
 	blob, err := s.client.Session()

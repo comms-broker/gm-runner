@@ -19,40 +19,11 @@ import (
 	"github.com/comms-broker/gm-runner/internal/transport/publisher"
 )
 
-var errFenced = errors.New("app: writes are fenced off after the lease ended")
-
-type fence struct {
-	closed atomic.Bool
-	ctx    context.Context
-	cancel context.CancelFunc
-}
-
-func newFence() *fence {
-	ctx, cancel := context.WithCancel(context.Background())
-	return &fence{ctx: ctx, cancel: cancel}
-}
-
-func (f *fence) check() error {
-	if f.closed.Load() {
-		return errFenced
-	}
-	return nil
-}
-
-func (f *fence) close() {
-	f.closed.Store(true)
-	f.cancel()
-}
-
 type inboxAppender struct {
 	store *store.Store
-	fence *fence
 }
 
 func (a inboxAppender) AppendInbox(ctx context.Context, payload []byte) error {
-	if err := a.fence.check(); err != nil {
-		return err
-	}
 	err := a.store.AppendInbox(ctx, payload)
 	switch {
 	case err == nil:
@@ -67,7 +38,6 @@ func (a inboxAppender) AppendInbox(ctx context.Context, payload []byte) error {
 
 type directChats struct {
 	chats *store.DirectChats
-	fence *fence
 }
 
 func (d directChats) Last(ctx context.Context, participantID string) (string, error) {
@@ -76,9 +46,6 @@ func (d directChats) Last(ctx context.Context, participantID string) (string, er
 }
 
 func (d directChats) Swap(ctx context.Context, participantID, conversationID string) (string, bool, error) {
-	if err := d.fence.check(); err != nil {
-		return "", false, err
-	}
 	return d.chats.Swap(ctx, participantID, conversationID)
 }
 

@@ -100,6 +100,14 @@ func (l *lease) keep(ctx context.Context) error {
 	}
 }
 
+func (l *lease) hold(ctx context.Context, f *fence) error {
+	err := l.keep(ctx)
+	if err != nil {
+		f.close(context.Background())
+	}
+	return err
+}
+
 func (l *lease) renew(ctx context.Context) error {
 	remaining := l.lastOK.Add(LeaseTTL).Sub(l.clock.Now())
 	if remaining <= 0 {

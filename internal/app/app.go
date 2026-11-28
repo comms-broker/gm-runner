@@ -137,7 +137,7 @@ type runner struct {
 }
 
 func run(ctx context.Context, cfg config.Config, stdout io.Writer, d deps) (err error) {
-	r := &runner{cfg: cfg, deps: d, log: logx.New(stdout, cfg.LogLevel()), reg: metrics.NewRegistry(), info: buildinfo.Read(), fence: newFence()}
+	r := &runner{cfg: cfg, deps: d, log: logx.New(stdout, cfg.LogLevel()), reg: metrics.NewRegistry(), info: buildinfo.Read(), fence: newFence(d.now, fenceWait)}
 	safego.Install(r.log, r.reg)
 	if d.getenv("GOMEMLIMIT") == "" {
 		debug.SetMemoryLimit(MemoryLimit)
@@ -536,12 +536,11 @@ func (r *runner) restoreBudget(ctx context.Context) error {
 	r.budget.b.Store(&persistedBudget{
 		b: b,
 		save: func(s budget.State) error {
-			if err := r.fence.check(); err != nil {
-				return err
-			}
-			ctx, cancel := context.WithTimeout(r.fence.ctx, persistTimeout)
-			defer cancel()
-			return state.Put(ctx, stateSendBudget, s)
+			return r.fence.do(func() error {
+				ctx, cancel := context.WithTimeout(r.fence.ctx, persistTimeout)
+				defer cancel()
+				return state.Put(ctx, stateSendBudget, s)
+			})
 		},
 		onErr: func(err error) {
 			r.log.Error("send budget not saved", slog.String("event", "budget_save_failed"), slog.String("error", err.Error()))
@@ -562,7 +561,10 @@ func (r *runner) serve(ctx context.Context, c *cleanup, l *lease) error {
 	saver := &sessionSaver{client: client, kv: r.kv, fence: r.fence, log: r.log}
 	recent := 0
 	if r.cfg.RestartBudget() {
-		if recent, err = recordStart(ctx, r.kv.State(), r.deps.now()); err != nil {
+		if err := r.fence.do(func() (err error) {
+			recent, err = recordStart(ctx, r.kv.State(), r.deps.now())
+			return err
+		}); err != nil {
 			return err
 		}
 	}
@@ -572,8 +574,8 @@ func (r *runner) serve(ctx context.Context, c *cleanup, l *lease) error {
 	}
 	writer, err := inbox.New(inbox.Options{
 		Sealer:   r.inboxKey,
-		Appender: inboxAppender{store: r.store, fence: r.fence},
-		Links:    links.New(directChats{chats: r.kv.DirectChats(), fence: r.fence}),
+		Appender: inboxAppender{store: r.store},
+		Links:    links.New(directChats{chats: r.kv.DirectChats()}),
 		Metrics:  newInboxMetrics(r.reg, r.log),
 		Timeout:  InboxTimeout,
 		Context:  r.fence.ctx,
@@ -585,20 +587,14 @@ func (r *runner) serve(ctx context.Context, c *cleanup, l *lease) error {
 	if err != nil {
 		return fmt.Errorf("app: notifier: %w", err)
 	}
-	eng, err := engine.New(engine.Options{Client: client, Owner: r.owner(), Notifier: tee, Sink: writer.Handle, Logger: r.log, Metrics: r.reg})
+	eng, err := engine.New(engine.Options{Client: client, Owner: r.owner(), Notifier: tee, Sink: r.fence.sink(writer.Handle), Logger: r.log, Metrics: r.reg})
 	if err != nil {
 		return fmt.Errorf("app: engine: %w", err)
 	}
 	c.push(eng.Stop)
 	keepCtx, stopKeep := context.WithCancel(context.Background())
 	lost := make(chan error, 1)
-	safego.Go("app.lease", func() {
-		err := l.keep(keepCtx)
-		if err != nil {
-			r.fence.close()
-		}
-		lost <- err
-	})
+	safego.Go("app.lease", func() { lost <- l.hold(keepCtx, r.fence) })
 	c.push(func() {
 		stopKeep()
 		if err := <-lost; err != nil {
@@ -617,21 +613,28 @@ func (r *runner) serve(ctx context.Context, c *cleanup, l *lease) error {
 		lost <- err
 		return r.leaseLost(eng, err)
 	case err := <-r.serveErr:
-		r.fence.close()
+		r.fence.close(context.Background())
 		eng.Stop()
 		return err
 	}
 }
 
 func (r *runner) leaseLost(eng *engine.Engine, cause error) error {
-	r.fence.close()
+	fenced := r.fence.close(context.Background())
 	eng.Stop()
-	r.log.Error("the lease ended, the session is closed", slog.String("event", "lease_lost"), slog.String("error", cause.Error()))
+	r.reportLoss("the lease ended, the session is closed", fenced, cause)
 	ctx, cancel := context.WithTimeout(context.Background(), failFlushWindow)
 	defer cancel()
 	r.stopServers(ctx)
 	r.flushEvents(ctx)
 	return cause
+}
+
+func (r *runner) reportLoss(msg string, fenced closure, cause error) {
+	if !fenced.Held {
+		r.log.Error("a write outlived its deadline, the fence is not confirmed closed", slog.String("event", "fence_timeout"))
+	}
+	r.log.Error(msg, slog.String("event", "lease_lost"), slog.String("error", cause.Error()), slog.Time("fenced_at", fenced.At), slog.Int64("writes", fenced.Writes))
 }
 
 func (r *runner) drainIdle() error {
@@ -655,7 +658,7 @@ func (r *runner) drain(eng *engine.Engine, saver *sessionSaver, l *lease, stopKe
 	clean := true
 	if err := eng.Drain(ctx); err != nil {
 		clean = false
-		r.fence.close()
+		r.fence.close(ctx)
 		r.log.Warn("events still in flight at the drain deadline", slog.String("event", "drain_timeout"), slog.Int("pending", eng.Pending()))
 	}
 	r.grpc.Shutdown(ctx)
@@ -677,10 +680,10 @@ func (r *runner) drain(eng *engine.Engine, saver *sessionSaver, l *lease, stopKe
 		leaseErr = <-lost
 	}
 	lost <- nil
-	r.fence.close()
+	fenced := r.fence.close(ctx)
 	if leaseErr != nil {
 		clean = false
-		r.log.Error("the lease ended during the drain", slog.String("event", "lease_lost"), slog.String("error", leaseErr.Error()))
+		r.reportLoss("the lease ended during the drain", fenced, leaseErr)
 	}
 	if clean {
 		if err := l.release(ctx); err != nil {
