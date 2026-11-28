@@ -174,11 +174,11 @@ func TestCancelPair(t *testing.T) {
 	h.wait(engine.StateUnpaired, "", false)
 	h.c.setPaired(true)
 	h.c.emit(engine.Paired{Epoch: epoch})
-	enginetest.Eventually(t, func() bool { return h.notes.Count("rejected") == 2 }, "the late completion's rejection")
-	if n := h.notes.Find("rejected")[1]; n.Reason != engine.RejectCancelled {
-		t.Fatalf("a completion after CancelPair was rejected as %q", n.Reason)
-	}
+	assertLateCompletionNotes(t, h, engine.RejectCancelled)
 	h.wait(engine.StateUnpaired, "", false)
+	if _, wipes, logouts := h.c.counts(); logouts != 1 || wipes != 1 {
+		t.Fatalf("the late completion was not unpaired: logouts %d, wipes %d", logouts, wipes)
+	}
 	if _, err := h.e.PairQR(context.Background()); err != nil {
 		t.Fatalf("PairQR after CancelPair = %v", err)
 	}

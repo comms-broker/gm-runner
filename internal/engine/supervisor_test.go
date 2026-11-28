@@ -254,9 +254,22 @@ func TestPairingTimeoutAndLateCompletion(t *testing.T) {
 	}
 	h.c.setPaired(true)
 	h.c.emit(engine.Paired{Epoch: epoch})
-	h.notes.WaitFor(t, enginetest.Note{Kind: "rejected", Reason: engine.RejectTimeout})
 	h.wait(engine.StateUnpaired, "", false)
 	h.c.noConnect(t)
+	assertLateCompletionNotes(t, h, engine.RejectTimeout)
+}
+
+func assertLateCompletionNotes(t *testing.T, h *harness, reason engine.RejectReason) {
+	t.Helper()
+	h.notes.WaitFor(t, enginetest.Note{Kind: "state", Status: engine.Status{State: engine.StateUnpaired}})
+	if got := h.notes.Find("rejected"); len(got) != 1 || got[0].Reason != reason {
+		t.Fatalf("rejections for one attempt = %+v, want one %q", got, reason)
+	}
+	for _, n := range h.notes.Find("state") {
+		if n.Status.Reason == engine.ReasonOwnerMismatch {
+			t.Fatalf("a late completion was reported as an owner mismatch: %+v", n.Status)
+		}
+	}
 }
 
 func TestPairingCallerGivesUp(t *testing.T) {

@@ -65,8 +65,6 @@ type supervisor struct {
 
 	budget        bool
 	pairing       *pairingAttempt
-	ended         uint64
-	endedReason   RejectReason
 	loggingOut    bool
 	userLogout    bool
 	logoutWaiters []chan error
@@ -671,7 +669,6 @@ func (e *Engine) endPairing(epoch uint64, reason RejectReason) {
 	p.stopTimer()
 	p.cancel()
 	s.pairing = nil
-	s.ended, s.endedReason = epoch, reason
 	if s.stopped {
 		return
 	}
@@ -684,13 +681,8 @@ func (e *Engine) paired0(ev Paired) {
 	p := s.pairing
 	if p == nil || p.epoch != ev.Epoch {
 		if !s.stopped && !s.loggingOut && s.owner == ownerNone && e.clientPaired() && (s.state == StateUnpaired || s.reason == ReasonLoggedOut) {
-			reason := RejectTimeout
-			if s.ended == ev.Epoch {
-				reason = s.endedReason
-			}
-			e.log.Warn("a pairing completed after it ended", slog.String("event", "pair_superseded"), slog.String("reason", string(reason)))
-			e.note(func(n Notifier) { n.PairingRejected(reason) })
-			e.setState(StateDisconnected, ReasonOwnerMismatch)
+			e.log.Warn("a pairing completed after it ended", slog.String("event", "pair_superseded"))
+			e.setState(StateDisconnected, ReasonLoggedOut)
 			s.owner = ownerFailed
 			e.startLogout()
 		}

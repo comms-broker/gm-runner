@@ -40,9 +40,12 @@ and Google-account pairing yields an account e-mail and a phone id.
   `timeout`, `cancelled`, `already_paired`, `unsupported_method`, `engine_error`. An owner
   that is never seen (formerly `owner_unknown`) is reported as `owner_mismatch` and logged
   with the event `owner_unknown`. A pairing that completes after its attempt ended
-  (formerly `superseded`) is unpaired and reported with the reason that ended the attempt,
-  `timeout` when the engine does not know it. A declined or wrong emoji and a caller that
-  gives up are `cancelled`; client failures are `engine_error`.
+  (formerly `superseded`, now reported as the reason that ended the attempt: `timeout`,
+  or `cancelled` for `CancelPair` and a caller that gives up) gets no second notification,
+  because that rejection was already sent when the attempt ended. Its session is unpaired
+  remotely and wiped, logged with the event `pair_superseded`; the state is
+  `disconnected(logged_out)` meanwhile, then `unpaired`. A declined or wrong emoji is
+  `cancelled`; client failures are `engine_error`.
 - Pairing attempts are not rate limited by the runner; the gateway's control plane limits
   them.
 
