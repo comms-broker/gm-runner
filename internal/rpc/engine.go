@@ -83,12 +83,16 @@ func DisconnectReason(r engine.Reason) runnerv1.DisconnectReason {
 
 func PairRejection(r engine.RejectReason) runnerv1.PairRejection {
 	switch r {
-	case engine.RejectOwnerMismatch, engine.RejectOwnerUnknown:
+	case engine.RejectOwnerMismatch:
 		return runnerv1.PairRejection_PAIR_REJECTION_OWNER_MISMATCH
 	case engine.RejectTimeout:
 		return runnerv1.PairRejection_PAIR_REJECTION_TIMEOUT
-	case engine.RejectDeclined, engine.RejectAborted:
+	case engine.RejectCancelled:
 		return runnerv1.PairRejection_PAIR_REJECTION_CANCELLED
+	case engine.RejectAlreadyPaired:
+		return runnerv1.PairRejection_PAIR_REJECTION_ALREADY_PAIRED
+	case engine.RejectUnsupportedMethod:
+		return runnerv1.PairRejection_PAIR_REJECTION_UNSUPPORTED_METHOD
 	}
 	return runnerv1.PairRejection_PAIR_REJECTION_ENGINE_ERROR
 }

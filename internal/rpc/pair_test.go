@@ -134,7 +134,7 @@ func TestPairUsesTheNotifiedExpiryOfTheFirstPayload(t *testing.T) {
 	exp := time.Unix(1700000555, 0)
 	h.eng.pairQR = func(context.Context) (string, error) {
 		h.pairing.PairingQR(qrSecond, exp)
-		h.pairing.PairingRejected(engine.RejectAborted)
+		h.pairing.PairingRejected(engine.RejectCancelled)
 		h.pairing.PairingQR(qrFirst, exp)
 		return qrFirst, nil
 	}
@@ -168,7 +168,7 @@ func TestPairKeepsNotificationsThatPrecedeTheReturnedPayload(t *testing.T) {
 		},
 		{
 			name:   "success after an earlier attempt's rejection",
-			notify: func(p *rpc.Pairing) { p.PairingRejected(engine.RejectAborted); p.PairingSucceeded("15550100001") },
+			notify: func(p *rpc.Pairing) { p.PairingRejected(engine.RejectCancelled); p.PairingSucceeded("15550100001") },
 			want:   []string{"qr:" + qrFirst, "succeeded:15550100001"},
 		},
 		{
@@ -179,13 +179,13 @@ func TestPairKeepsNotificationsThatPrecedeTheReturnedPayload(t *testing.T) {
 		},
 		{
 			name:   "refresh after an earlier attempt's rejection",
-			notify: func(p *rpc.Pairing) { p.PairingRejected(engine.RejectAborted); p.PairingQR(qrSecond, exp2) },
+			notify: func(p *rpc.Pairing) { p.PairingRejected(engine.RejectCancelled); p.PairingQR(qrSecond, exp2) },
 			later:  func(p *rpc.Pairing) { p.PairingSucceeded("15550100001") },
 			want:   []string{"qr:" + qrFirst, "qr:" + qrSecond, "succeeded:15550100001"},
 		},
 		{
 			name:   "rejection after the payload was notified",
-			notify: func(p *rpc.Pairing) { p.PairingQR(qrFirst, exp1); p.PairingRejected(engine.RejectFailed) },
+			notify: func(p *rpc.Pairing) { p.PairingQR(qrFirst, exp1); p.PairingRejected(engine.RejectEngineError) },
 			want:   []string{"qr:" + qrFirst, "rejected:PAIR_REJECTION_ENGINE_ERROR"},
 		},
 	}
@@ -277,7 +277,7 @@ func TestPairGoogleStreamsTheEmoji(t *testing.T) {
 	}
 	h.pairing.PairingQR(qrFirst, time.Time{})
 	h.pairing.PairingEmoji(emojiSecr, time.Unix(1700000999, 0))
-	h.pairing.PairingRejected(engine.RejectDeclined)
+	h.pairing.PairingRejected(engine.RejectCancelled)
 	rest, err := recvAll(t, stream)
 	if err != nil || len(rest) != 1 || rest[0].GetRejected().GetReason() != runnerv1.PairRejection_PAIR_REJECTION_CANCELLED {
 		t.Fatalf("rest = %v, %v", rest, err)
@@ -373,7 +373,6 @@ func TestPairStartErrors(t *testing.T) {
 		{context.DeadlineExceeded, codes.OK, runnerv1.PairRejection_PAIR_REJECTION_ENGINE_ERROR},
 		{engine.ErrInvalidCookies, codes.InvalidArgument, 0},
 		{engine.ErrPairingInProgress, codes.OK, runnerv1.PairRejection_PAIR_REJECTION_IN_PROGRESS},
-		{engine.ErrPairRateLimited, codes.ResourceExhausted, 0},
 		{engine.ErrPairingNotAllowed, codes.FailedPrecondition, 0},
 		{engine.ErrStopped, codes.Unavailable, 0},
 		{engine.ErrNotStarted, codes.Unavailable, 0},
@@ -531,7 +530,7 @@ func TestPairingToleratesOutcomesWithoutAStream(t *testing.T) {
 	p.PairingRejected(engine.RejectTimeout)
 	h := newHarness(t, nil)
 	h.pairing.PairingSucceeded("stale")
-	h.pairing.PairingRejected(engine.RejectAborted)
+	h.pairing.PairingRejected(engine.RejectCancelled)
 	h.eng.pairQR = func(context.Context) (string, error) { return qrFirst, nil }
 	stream, err := h.client.Pair(testCtx(t), qrRequest())
 	if err != nil {
@@ -540,7 +539,7 @@ func TestPairingToleratesOutcomesWithoutAStream(t *testing.T) {
 	if r, err := stream.Recv(); err != nil || r.GetQr() == nil {
 		t.Fatalf("first = %v, %v", r, err)
 	}
-	h.pairing.PairingRejected(engine.RejectOwnerUnknown)
+	h.pairing.PairingRejected(engine.RejectOwnerMismatch)
 	got, err := recvAll(t, stream)
 	if err != nil || len(got) != 1 || got[0].GetRejected().GetReason() != runnerv1.PairRejection_PAIR_REJECTION_OWNER_MISMATCH {
 		t.Fatalf("got %v, %v", got, err)
@@ -549,14 +548,13 @@ func TestPairingToleratesOutcomesWithoutAStream(t *testing.T) {
 
 func TestPairRejectionMapping(t *testing.T) {
 	for in, want := range map[engine.RejectReason]runnerv1.PairRejection{
-		engine.RejectOwnerMismatch: runnerv1.PairRejection_PAIR_REJECTION_OWNER_MISMATCH,
-		engine.RejectOwnerUnknown:  runnerv1.PairRejection_PAIR_REJECTION_OWNER_MISMATCH,
-		engine.RejectTimeout:       runnerv1.PairRejection_PAIR_REJECTION_TIMEOUT,
-		engine.RejectDeclined:      runnerv1.PairRejection_PAIR_REJECTION_CANCELLED,
-		engine.RejectAborted:       runnerv1.PairRejection_PAIR_REJECTION_CANCELLED,
-		engine.RejectFailed:        runnerv1.PairRejection_PAIR_REJECTION_ENGINE_ERROR,
-		engine.RejectSuperseded:    runnerv1.PairRejection_PAIR_REJECTION_ENGINE_ERROR,
-		"":                         runnerv1.PairRejection_PAIR_REJECTION_ENGINE_ERROR,
+		engine.RejectOwnerMismatch:     runnerv1.PairRejection_PAIR_REJECTION_OWNER_MISMATCH,
+		engine.RejectTimeout:           runnerv1.PairRejection_PAIR_REJECTION_TIMEOUT,
+		engine.RejectCancelled:         runnerv1.PairRejection_PAIR_REJECTION_CANCELLED,
+		engine.RejectAlreadyPaired:     runnerv1.PairRejection_PAIR_REJECTION_ALREADY_PAIRED,
+		engine.RejectUnsupportedMethod: runnerv1.PairRejection_PAIR_REJECTION_UNSUPPORTED_METHOD,
+		engine.RejectEngineError:       runnerv1.PairRejection_PAIR_REJECTION_ENGINE_ERROR,
+		"":                             runnerv1.PairRejection_PAIR_REJECTION_ENGINE_ERROR,
 	} {
 		if got := rpc.PairRejection(in); got != want {
 			t.Errorf("PairRejection(%q) = %v, want %v", in, got, want)

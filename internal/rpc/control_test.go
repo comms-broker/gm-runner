@@ -125,7 +125,7 @@ func TestGetStateMapsTheStatus(t *testing.T) {
 		{"connecting", rpc.StatusView{State: engine.StateConnecting, Paired: true, Identity: "id-1"}, &runnerv1.EngineStatus{State: runnerv1.EngineState_ENGINE_STATE_CONNECTING, Paired: true, Identity: "id-1"}},
 		{"connected", rpc.StatusView{State: engine.StateConnected, Paired: true, Identity: "id-1", Since: since}, &runnerv1.EngineStatus{State: runnerv1.EngineState_ENGINE_STATE_CONNECTED, Paired: true, Identity: "id-1", AcceptingSends: true}},
 		{"connected unpaired", rpc.StatusView{State: engine.StateConnected}, &runnerv1.EngineStatus{State: runnerv1.EngineState_ENGINE_STATE_CONNECTED}},
-		{"shutdown", rpc.StatusView{State: engine.StateDisconnected, Reason: engine.ReasonShutdown, Paired: true}, &runnerv1.EngineStatus{State: runnerv1.EngineState_ENGINE_STATE_DISCONNECTED, Paired: true}},
+		{"shutdown", rpc.StatusView{State: engine.StateDisconnected, Reason: engine.Reason("shutdown"), Paired: true}, &runnerv1.EngineStatus{State: runnerv1.EngineState_ENGINE_STATE_DISCONNECTED, Paired: true}},
 		{"unknown state", rpc.StatusView{State: "weird"}, &runnerv1.EngineStatus{}},
 	}
 	reasons := map[engine.Reason]runnerv1.DisconnectReason{

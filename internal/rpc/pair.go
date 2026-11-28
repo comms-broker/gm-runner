@@ -319,8 +319,6 @@ func (s *service) startFailed(stream grpc.ServerStreamingServer[runnerv1.PairRes
 		return status.Error(codes.InvalidArgument, "google_cookies are invalid")
 	case errors.Is(err, engine.ErrPairingInProgress):
 		return s.refuse(stream, method, runnerv1.PairRejection_PAIR_REJECTION_IN_PROGRESS)
-	case errors.Is(err, engine.ErrPairRateLimited):
-		return status.Error(codes.ResourceExhausted, "too many pairing attempts in the last hour")
 	case errors.Is(err, engine.ErrPairingNotAllowed):
 		return status.Error(codes.FailedPrecondition, "pairing is allowed only while unpaired")
 	case errors.Is(err, engine.ErrStopped), errors.Is(err, engine.ErrNotStarted):

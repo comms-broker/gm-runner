@@ -47,7 +47,7 @@ func TestGoldenEvents(t *testing.T) {
 		"engine_state_connected":          b.EngineState(engine.Status{State: engine.StateConnected, Paired: true}),
 		"engine_state_disconnected":       b.EngineState(engine.Status{State: engine.StateDisconnected, Reason: engine.ReasonReplaced, Paired: true}),
 		"engine_state_restart_budget":     b.EngineState(engine.Status{State: engine.StateDisconnected, Reason: engine.ReasonRestartBudget}),
-		"engine_state_shutdown":           b.EngineState(engine.Status{State: engine.StateDisconnected, Reason: engine.ReasonShutdown, Paired: true}),
+		"engine_state_shutdown":           b.EngineState(engine.Status{State: engine.StateDisconnected, Reason: engine.Reason("shutdown"), Paired: true}),
 		"pairing_qr":                      b.PairingQR(exp),
 		"pairing_succeeded":               b.PairingSucceeded(),
 		"pairing_rejected":                b.PairingRejected(runnerv1.PairRejection_PAIR_REJECTION_OWNER_MISMATCH),
@@ -138,7 +138,7 @@ func TestStateAndRejectionStrings(t *testing.T) {
 			t.Errorf("ReasonString(%q) dropped a listed reason", r)
 		}
 	}
-	if events.ReasonString(engine.ReasonShutdown) != "" || events.StateString("odd") != "" {
+	if events.ReasonString(engine.Reason("shutdown")) != "" || events.StateString("odd") != "" {
 		t.Error("an unlisted value passed through")
 	}
 }
@@ -266,7 +266,7 @@ func TestPublishesInOrderWithoutSecrets(t *testing.T) {
 	p.PairingRefused(runnerv1.PairRejection_PAIR_REJECTION_ALREADY_PAIRED)
 	tee.PairingSucceeded("15550100001")
 	tee.StateChanged(engine.Status{State: engine.StateConnecting, Paired: true})
-	tee.StateChanged(engine.Status{State: engine.StateDisconnected, Reason: engine.ReasonShutdown, Paired: true})
+	tee.StateChanged(engine.Status{State: engine.StateDisconnected, Reason: engine.Reason("shutdown"), Paired: true})
 	tee.LogoutFailed(1)
 	tee.SessionChanged()
 	flush(t, p)
@@ -320,9 +320,9 @@ func TestOverflowKeepsPairingEvents(t *testing.T) {
 	p.PairingSucceeded("")
 	eventually(t, "the first put to start", func() bool { return bus.callCount() == 1 })
 	p.PairingRejected(engine.RejectTimeout)
-	p.PairingRejected(engine.RejectAborted)
+	p.PairingRejected(engine.RejectCancelled)
 	p.PairingRejected(engine.RejectOwnerMismatch)
-	p.PairingRejected(engine.RejectFailed)
+	p.PairingRejected(engine.RejectEngineError)
 	p.StateChanged(engine.Status{State: engine.StateUnpaired})
 	close(bus.block)
 	flush(t, p)
