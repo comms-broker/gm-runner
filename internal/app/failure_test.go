@@ -18,6 +18,7 @@ import (
 	runnerv1 "github.com/comms-broker/gm-runner/internal/gen/commsbroker/runner/v1"
 	"github.com/comms-broker/gm-runner/internal/keys"
 	"github.com/comms-broker/gm-runner/internal/logx"
+	"github.com/comms-broker/gm-runner/internal/store"
 )
 
 func TestRefusesToStart(t *testing.T) {
@@ -212,7 +213,7 @@ func TestSecondInstanceWaitsForTheLeaseAndTakesOver(t *testing.T) {
 	eventually(t, "the first instance's row", func() bool { return len(e.inbox()) == 1 })
 	second := e.startWith(func(*deps) {})
 	deadline := time.Now().Add(30 * time.Second)
-	for second.logLines("lease_held")+second.logLines("lease_retry")+second.logLines("start_retry") == 0 {
+	for second.logLines("lease_held") == 0 {
 		if time.Now().After(deadline) {
 			t.Fatalf("the second instance did not wait:\n%s", second.logs())
 		}
@@ -231,6 +232,78 @@ func TestSecondInstanceWaitsForTheLeaseAndTakesOver(t *testing.T) {
 	second.ready()
 	second.waitState(runnerv1.EngineState_ENGINE_STATE_CONNECTED, 0)
 	eventually(t, "the second instance's row", func() bool { return len(e.inbox()) == 2 })
+	if err := second.stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWaitingInstanceLeavesTheConnectionsToTheRunningOne(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	const total = 300
+	steps := []any{conversation("1001", false, true, alice)}
+	var want []key
+	for i := range total {
+		id := fmt.Sprintf("m-%03d", i)
+		steps = append(steps, message("1001", id, alice, "text "+id))
+		want = append(want, key{"message", id})
+	}
+	script := pairedScript(steps...)
+	script["interval_ms"] = 30
+	e.script(script)
+	first := e.start()
+	first.waitState(runnerv1.EngineState_ENGINE_STATE_CONNECTED, 0)
+	eventually(t, "the first rows", func() bool { return len(e.inbox()) >= 5 })
+	clock := enginetest.NewClock()
+	second := e.startWith(func(d *deps) { d.clock = clock })
+	eventually(t, "the second instance to wait for the lease", func() bool { return second.logLines("lease_held") > 0 })
+	clock.WaitTimer(t, LeaseEvery)
+	connections := func() int {
+		return e.count("SELECT count(*) FROM pg_stat_activity WHERE usename = $1", e.acct.Role)
+	}
+	eventually(t, "the waiting instance to close its connections", func() bool { return connections() <= store.MaxConns })
+	var (
+		peak atomic.Int64
+		stop = make(chan struct{})
+		wg   sync.WaitGroup
+	)
+	wg.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if n := int64(connections()); n > peak.Load() {
+				peak.Store(n)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
+	if killed := e.count("SELECT count(*) FROM (SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1 AND application_name = 'gm-runner-inbox') k", e.acct.Role); killed != 1 {
+		t.Fatalf("terminated %d inbox connections", killed)
+	}
+	eventually(t, "every scripted message", func() bool { return len(dedupe(messages(e.inbox()))) >= total })
+	close(stop)
+	wg.Wait()
+	if got := dedupe(messages(e.inbox())); !slices.Equal(got, want) {
+		t.Fatalf("messages while the second instance waited\n got %v\nwant %v", got, want)
+	}
+	if first.logLines("inbox_refused") != 0 {
+		t.Fatalf("an event was refused:\n%s", first.logs())
+	}
+	if p := peak.Load(); p > store.MaxConns {
+		t.Fatalf("%d connections while the second instance waited, the running one may use %d", p, store.MaxConns)
+	}
+	if second.logLines("engine_started") != 0 {
+		t.Fatal("the waiting instance opened its session")
+	}
+	if err := first.stop(); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(LeaseEvery)
+	second.ready()
+	second.waitState(runnerv1.EngineState_ENGINE_STATE_CONNECTED, 0)
 	if err := second.stop(); err != nil {
 		t.Fatal(err)
 	}

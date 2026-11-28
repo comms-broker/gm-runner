@@ -26,6 +26,7 @@ var (
 type leaser interface {
 	Lease(ctx context.Context, instance string) (int64, error)
 	Release(ctx context.Context, instance string) error
+	Disconnect()
 }
 
 type lease struct {
@@ -46,6 +47,7 @@ func newInstanceID() (string, error) {
 }
 
 func (l *lease) acquire(ctx context.Context) error {
+	l.store.Disconnect()
 	for attempt := 1; ; attempt++ {
 		sent := l.clock.Now()
 		epoch, err := l.store.Lease(ctx, l.instance)
@@ -65,6 +67,7 @@ func (l *lease) acquire(ctx context.Context) error {
 		default:
 			return fmt.Errorf("app: lease: %w", err)
 		}
+		l.store.Disconnect()
 		select {
 		case <-ctx.Done():
 			return ctx.Err()

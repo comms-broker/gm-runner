@@ -90,7 +90,7 @@ The phone's number must equal `CB_EXPECTED_NUMBER`. Another number ends the pair
 
 Everything the runner reads and writes outside the process is described in [`docs/contract.md`](docs/contract.md): the gRPC service, the `inbox` and `device_store` rows (sealed with keys derived from the account key that KMS unwraps), the lease, the EventBridge events and the HTTP endpoints. Message definitions are in `proto/`.
 
-One instance writes for an account at a time. The runner takes a lease in the database before it opens the session, renews it every 10 seconds and exits without writing when the lease is lost. A second instance waits until the lease is free. On `SIGTERM` it stops taking events, lets the write in flight finish, saves the session, releases the lease, closes the session and exits within `CB_DRAIN_TIMEOUT`. A second signal exits at once.
+One instance writes for an account at a time. The runner takes a lease in the database before it opens the session, renews it every 10 seconds and exits without writing when the lease is lost. A second instance waits until the lease is free and holds no database connection between its attempts; a running instance uses at most 3 of the login's 4 connections, so the waiting instance's lease call never takes one the running instance needs. On `SIGTERM` it stops taking events, lets the write in flight finish, saves the session, releases the lease, closes the session and exits within `CB_DRAIN_TIMEOUT`. A second signal exits at once.
 
 ## Passivity
 

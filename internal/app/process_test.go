@@ -223,7 +223,7 @@ func TestSecondProcessTakesOverWhenTheFirstIsKilled(t *testing.T) {
 	second := e.spawn(t)
 	b := second.instance()
 	eventually(t, "the second process to wait", func() bool {
-		return b.logLines("lease_held")+b.logLines("lease_retry")+b.logLines("start_retry") > 0
+		return b.logLines("lease_held") > 0
 	})
 	if st := b.state(); st.GetState() == runnerv1.EngineState_ENGINE_STATE_CONNECTED {
 		t.Fatalf("the waiting process reports %v", st)

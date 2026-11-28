@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ type scriptedLeaser struct {
 	calls    int
 	block    chan struct{}
 	released []string
+	idle     []int
 }
 
 func (s *scriptedLeaser) Lease(ctx context.Context, instance string) (int64, error) {
@@ -47,6 +49,18 @@ func (s *scriptedLeaser) Release(_ context.Context, instance string) error {
 	defer s.mu.Unlock()
 	s.released = append(s.released, instance)
 	return nil
+}
+
+func (s *scriptedLeaser) Disconnect() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.idle = append(s.idle, s.calls)
+}
+
+func (s *scriptedLeaser) disconnects() []int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.idle)
 }
 
 func (s *scriptedLeaser) callCount() int {
@@ -121,6 +135,9 @@ func TestAcquireWaitsWhileTheLeaseIsHeld(t *testing.T) {
 	}
 	if s.callCount() != 4 || l.epoch != 7 || !l.lastOK.Equal(clock.Now()) {
 		t.Fatalf("calls %d epoch %d lastOK %v", s.callCount(), l.epoch, l.lastOK)
+	}
+	if got := s.disconnects(); !slices.Equal(got, []int{0, 1, 2, 3}) {
+		t.Fatalf("disconnected after calls %v, want before the first and after every refused one", got)
 	}
 }
 
