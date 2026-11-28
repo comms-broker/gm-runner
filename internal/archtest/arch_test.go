@@ -1,6 +1,7 @@
 package archtest
 
 import (
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -210,5 +211,96 @@ func TestBasePath(t *testing.T) {
 		if got := basePath(&packages.Package{PkgPath: in}); got != want {
 			t.Fatalf("basePath(%q) = %q", in, got)
 		}
+	}
+}
+
+var moduleLayers = Layers{
+	Groups: map[string][]string{
+		"engine adapters": {module + "/internal/gm", module + "/internal/fake"},
+		"store":           {module + "/internal/store"},
+		"transports":      {module + "/internal/transport"},
+		"rpc":             {module + "/internal/rpc", module + "/internal/events", module + "/internal/httpd"},
+	},
+	Wiring: []string{module + "/internal/app", module + "/cmd/gm-runner"},
+}
+
+func TestLayersStayIndependent(t *testing.T) {
+	_, build := modulePackages(t)
+	report(t, CheckLayers(build, moduleLayers))
+	wiring := false
+	for _, p := range build {
+		if p.PkgPath == module+"/internal/app" {
+			wiring = len(CheckLayers([]*packages.Package{p}, Layers{Groups: moduleLayers.Groups})) == 1
+		}
+	}
+	if !wiring {
+		t.Fatal("internal/app does not touch several layers, so the rule checks nothing")
+	}
+}
+
+func TestSelfLayerRuleFails(t *testing.T) {
+	pkg := func(path string, imports ...string) *packages.Package {
+		p := &packages.Package{PkgPath: path, Imports: map[string]*packages.Package{}}
+		for _, i := range imports {
+			p.Imports[i] = &packages.Package{PkgPath: i}
+		}
+		return p
+	}
+	l := Layers{Groups: map[string][]string{"a": {"x/a"}, "b": {"x/b"}, "c": {"x/c"}}, Wiring: []string{"x/wire"}}
+	got := CheckLayers([]*packages.Package{
+		pkg("x/a/inner", "x/a", "x/plain"),
+		pkg("x/a", "x/b"),
+		pkg("x/plain", "x/b", "x/c"),
+		pkg("x/plain2", "x/c"),
+		pkg("x/wire", "x/a", "x/b", "x/c"),
+	}, l)
+	requireViolations(t, got, "x/a: touches a, b", "x/plain: touches b, c")
+	if len(got) != 2 {
+		t.Fatalf("violations %v", details(got))
+	}
+}
+
+func TestNoticeNamesEveryLinkedModule(t *testing.T) {
+	pkgs, err := Load(root(t), false, "./cmd/gm-runner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	modules := LinkedModules(pkgs, module)
+	if !slices.Contains(modules, ProtocolModule) || len(modules) < 10 {
+		t.Fatalf("linked modules %v", modules)
+	}
+	notice, err := os.ReadFile(filepath.Join(root(t), "NOTICE"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	report(t, CheckNotice(modules, string(notice)))
+}
+
+func TestSelfNoticeRuleFails(t *testing.T) {
+	got := CheckNotice([]string{"example.com/listed", "example.com/missing", "example.com/list"}, "example.com/listed (v1), MIT\n")
+	requireViolations(t, got, "example.com/missing", "example.com/list:")
+	if len(got) != 2 {
+		t.Fatalf("violations %v", details(got))
+	}
+}
+
+func TestWorkflowBasics(t *testing.T) {
+	name := filepath.Join(".github", "workflows", "ci.yml")
+	text, err := os.ReadFile(filepath.Join(root(t), name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	report(t, CheckWorkflow(name, string(text)))
+	if !strings.Contains(string(text), "uses: ") {
+		t.Fatal("the workflow uses no action, so the pin rule checks nothing")
+	}
+}
+
+func TestSelfWorkflowRuleFails(t *testing.T) {
+	bad := "on: push\npermissions: write-all\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@v7\n      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5\n"
+	got := CheckWorkflow("bad.yml", bad)
+	requireViolations(t, got, "actions/checkout@v7 is not pinned", "permissions are not contents: read", "write permission", "not cancelled")
+	if len(got) != 4 {
+		t.Fatalf("violations %v", details(got))
 	}
 }

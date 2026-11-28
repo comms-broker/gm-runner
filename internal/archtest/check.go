@@ -66,7 +66,7 @@ func (v Violation) String() string { return v.Rule + ": " + v.Package + ": " + v
 
 func Load(dir string, tests bool, patterns ...string) ([]*packages.Package, error) {
 	cfg := &packages.Config{
-		Mode:  packages.NeedName | packages.NeedImports | packages.NeedDeps | packages.NeedTypes | packages.NeedTypesInfo | packages.NeedSyntax | packages.NeedFiles,
+		Mode:  packages.NeedName | packages.NeedImports | packages.NeedDeps | packages.NeedTypes | packages.NeedTypesInfo | packages.NeedSyntax | packages.NeedFiles | packages.NeedModule,
 		Dir:   dir,
 		Tests: tests,
 	}
