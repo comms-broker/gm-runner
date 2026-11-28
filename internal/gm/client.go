@@ -643,5 +643,5 @@ func (c *Client) FetchMedia(ctx context.Context, m engine.Media) (io.ReadCloser,
 		}
 		cli, _ = c.newLibgm(auth)
 	}
-	return cli.DownloadMedia(ctx, m.ID(), m.Key())
+	return classifyMedia(cli.DownloadMedia(ctx, m.ID(), m.Key()))
 }

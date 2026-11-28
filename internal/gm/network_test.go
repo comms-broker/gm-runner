@@ -261,3 +261,45 @@ func TestDetachWipesAtOnceAndUnpairsLater(t *testing.T) {
 		t.Fatalf("unpair without a session = %v", err)
 	}
 }
+
+func TestFetchMediaClassifiesGoneAndCorruptAttachments(t *testing.T) {
+	google := newFakeGoogle()
+	m, _ := engine.NewMedia("media-1", mediaKey, "image/png", 10, engine.MediaImage)
+	offline, _ := storedClient(t, google)
+	for _, code := range []int{http.StatusNotFound, http.StatusGone} {
+		google.mu.Lock()
+		google.mediaHTTP = code
+		google.mu.Unlock()
+		if _, err := offline.FetchMedia(context.Background(), m); !errors.Is(err, ErrMediaGone) {
+			t.Fatalf("http %d = %v", code, err)
+		}
+	}
+	google.mu.Lock()
+	google.mediaHTTP = http.StatusInternalServerError
+	google.mu.Unlock()
+	if _, err := offline.FetchMedia(context.Background(), m); err == nil || errors.Is(err, ErrMediaGone) {
+		t.Fatalf("http 500 = %v", err)
+	}
+	other, err := crypto.NewAESGCMHelper(bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	google.mu.Lock()
+	google.mediaHTTP = 0
+	google.media, err = other.EncryptData([]byte("not for this key"))
+	google.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, err := offline.FetchMedia(context.Background(), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	if _, err := io.ReadAll(rc); !MediaCorrupt(err) {
+		t.Fatalf("read with the wrong key = %v", err)
+	}
+	if MediaCorrupt(nil) || MediaCorrupt(io.ErrUnexpectedEOF) {
+		t.Fatal("MediaCorrupt matched an unrelated error")
+	}
+}

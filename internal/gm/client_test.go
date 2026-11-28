@@ -29,6 +29,7 @@ type fakeGoogle struct {
 	stream     *io.PipeWriter
 	answers    map[gmproto.ActionType]func([]byte) proto.Message
 	media      []byte
+	mediaHTTP  int
 	revokeHTTP int
 }
 
@@ -70,9 +71,12 @@ func (g *fakeGoogle) RoundTrip(req *http.Request) (*http.Response, error) {
 		return respond(req, code, io.NopCloser(strings.NewReader("[]"))), nil
 	case strings.HasSuffix(path, "/upload") && req.Method == http.MethodGet:
 		g.mu.Lock()
-		media := g.media
+		media, code := g.media, g.mediaHTTP
 		g.mu.Unlock()
-		return respond(req, http.StatusOK, io.NopCloser(bytes.NewReader(media))), nil
+		if code == 0 {
+			code = http.StatusOK
+		}
+		return respond(req, code, io.NopCloser(bytes.NewReader(media))), nil
 	case strings.HasSuffix(path, ackPath):
 		body, _ := io.ReadAll(req.Body)
 		var ack gmproto.AckMessageRequest
