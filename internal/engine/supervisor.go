@@ -54,11 +54,10 @@ type supervisor struct {
 	retryToken uint64
 	retryStop  func()
 
-	owner          ownerCheck
-	ownerToken     uint64
-	ownerStop      func()
-	justPaired     bool
-	refusedPending bool
+	owner      ownerCheck
+	ownerToken uint64
+	ownerStop  func()
+	justPaired bool
 
 	budget       bool
 	pairing      *pairingAttempt
@@ -130,11 +129,10 @@ func (e *Engine) shutdown() {
 	if s.stopBase != nil {
 		s.stopBase()
 	}
-	e.setDeliver(false)
+	e.admit.close()
 	e.setState(StateDisconnected, ReasonShutdown)
 }
 
-func (e *Engine) setDeliver(on bool) { e.deliver.Store(on) }
 
 func (e *Engine) setState(state State, reason Reason) {
 	s := &e.sv
@@ -247,7 +245,7 @@ func (e *Engine) dial() {
 	e.cancelRetry()
 	e.teardown()
 	if !e.clientPaired() {
-		e.setDeliver(false)
+		e.admit.close()
 		e.setState(StateUnpaired, ReasonNone)
 		return
 	}
@@ -260,8 +258,9 @@ func (e *Engine) dial() {
 		e.verifyOwner()
 	case len(numbers) == 0 && s.owner == ownerNone:
 		s.owner = ownerPending
-		e.setDeliver(false)
+		e.admit.close()
 	}
+	e.admit.forget()
 	s.epoch++
 	epoch := s.epoch
 	ctx, cancel := context.WithCancel(s.base)
@@ -278,16 +277,13 @@ func (e *Engine) verifyOwner() {
 	was := s.owner
 	s.owner = ownerVerified
 	e.cancelOwnerTimer()
-	e.setDeliver(true)
+	refused := e.admit.openUp()
 	if s.justPaired {
 		s.justPaired = false
 		e.note(func(n Notifier) { n.PairingSucceeded() })
 	}
-	if was == ownerPending && s.refusedPending {
-		s.refusedPending = false
-		if s.phase != connNone {
-			e.dial()
-		}
+	if was == ownerPending && refused && s.phase != connNone {
+		e.dial()
 	}
 }
 
@@ -373,8 +369,8 @@ func (e *Engine) loggedOut() {
 	e.cancelRetry()
 	e.cancelOwnerTimer()
 	e.teardown()
-	s.owner, s.failures, s.justPaired, s.refusedPending = ownerNone, 0, false, false
-	e.setDeliver(false)
+	s.owner, s.failures, s.justPaired = ownerNone, 0, false
+	e.admit.close()
 	_ = safego.Call("engine.client", func() error {
 		e.client.Wipe()
 		return nil
@@ -387,8 +383,8 @@ func (e *Engine) rejectOwner(reason RejectReason) {
 	e.cancelRetry()
 	e.cancelOwnerTimer()
 	e.teardown()
-	s.owner, s.justPaired, s.refusedPending, s.failures = ownerFailed, false, false, 0
-	e.setDeliver(false)
+	s.owner, s.justPaired, s.failures = ownerFailed, false, 0
+	e.admit.close()
 	e.log.Warn("pairing rejected", slog.String("event", "pair_rejected"), slog.String("reason", string(reason)))
 	e.note(func(n Notifier) { n.PairingRejected(reason) })
 	e.setState(StateDisconnected, ReasonOwnerMismatch)
@@ -518,13 +514,6 @@ func (e *Engine) learned(numbers []string) {
 	}
 }
 
-func (e *Engine) refusedWhilePending() {
-	s := &e.sv
-	if s.owner == ownerPending {
-		s.refusedPending = true
-	}
-}
-
 func (e *Engine) sinkRefused() {
 	s := &e.sv
 	if s.stopped || s.phase != connUp {
@@ -626,7 +615,7 @@ func (e *Engine) paired0(ev Paired) {
 	default:
 		s.justPaired = true
 		s.owner = ownerPending
-		e.setDeliver(false)
+		e.admit.close()
 		e.armOwnerTimer()
 	}
 	e.dial()

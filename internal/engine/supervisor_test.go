@@ -890,3 +890,30 @@ func TestStartRacingStop(t *testing.T) {
 		}
 	}
 }
+
+func TestOwnerLearnedJustBeforeARefusalRedials(t *testing.T) {
+	for i := range 50 {
+		c := newMock(false)
+		h := newHarness(t, c)
+		h.start(0)
+		epoch := pairQR(t, h)
+		c.setPaired(true)
+		c.emit(engine.Paired{Epoch: epoch})
+		call := c.nextConnect(t)
+		call.reply <- nil
+		h.flush()
+		c.setPaired(true, owner)
+		c.emit(engine.SelfNumbers{Epoch: call.epoch, Numbers: []string{owner}})
+		if c.emit(engine.Conversation{Chat: chat(t, "7")}) {
+			h.e.Stop()
+			continue
+		}
+		redial := c.nextConnect(t)
+		if redial.epoch <= call.epoch {
+			t.Fatalf("run %d: redial epoch %d is not newer than %d", i, redial.epoch, call.epoch)
+		}
+		redial.reply <- nil
+		h.wait(engine.StateConnected, "", true)
+		h.e.Stop()
+	}
+}

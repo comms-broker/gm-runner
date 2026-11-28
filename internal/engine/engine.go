@@ -92,10 +92,10 @@ type Engine struct {
 	snap    atomic.Pointer[Status]
 	started atomic.Bool
 	stopped atomic.Bool
-	deliver atomic.Bool
 	sending atomic.Bool
 
-	sv supervisor
+	admit admission
+	sv    supervisor
 }
 
 func New(o Options) (*Engine, error) {
@@ -345,7 +345,7 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (Sent, error) {
 
 func (e *Engine) ready() bool {
 	st := e.Status()
-	return st.State == StateConnected && st.Paired && e.deliver.Load() && !e.stopped.Load()
+	return st.State == StateConnected && st.Paired && e.admit.isOpen() && !e.stopped.Load()
 }
 
 func (e *Engine) RequestHistory(context.Context, HistoryRequest) error {
@@ -360,7 +360,7 @@ func (e *Engine) FetchMedia(ctx context.Context, m Media, limits MediaLimits) (i
 	if m.size > limits.MaxBytes {
 		return nil, ErrMediaTooLarge
 	}
-	if e.stopped.Load() || !e.Status().Paired || !e.deliver.Load() {
+	if e.stopped.Load() || !e.Status().Paired || !e.admit.isOpen() {
 		return nil, ErrNotConnected
 	}
 	fctx, cancel := context.WithCancel(ctx)
@@ -457,8 +457,7 @@ func (e *Engine) onClientEvent(ev Event) (taken bool) {
 }
 
 func (e *Engine) deliverData(ev Event) bool {
-	if !e.deliver.Load() {
-		e.post(e.refusedWhilePending)
+	if !e.admit.admit() {
 		return false
 	}
 	ok := false
