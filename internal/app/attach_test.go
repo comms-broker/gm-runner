@@ -20,6 +20,17 @@ func (p rpcProbe) StateChanged(engine.Status) {
 	p.seen <- p.ref.Reconnect()
 }
 
+type startProbe struct {
+	*fake.Client
+	ref     *engineRef
+	atStart error
+}
+
+func (c *startProbe) OnEvent(handler func(engine.Event) bool) func() {
+	_, c.atStart = c.ref.FetchMedia(context.Background(), engine.Media{}, engine.MediaLimits{})
+	return c.Client.OnEvent(handler)
+}
+
 func TestTheStartsEngineStateIsPublishedOnlyOnceRPCsReachTheEngine(t *testing.T) {
 	ref := &engineRef{since: time.Now()}
 	if err := ref.Connect(); !errors.Is(err, engine.ErrNotStarted) {
@@ -33,13 +44,17 @@ func TestTheStartsEngineStateIsPublishedOnlyOnceRPCsReachTheEngine(t *testing.T)
 		t.Fatal(err)
 	}
 	probe := rpcProbe{ref: ref, seen: make(chan error, 8)}
-	eng, err := engine.New(engine.Options{Client: client, Owner: "+15550100010", Notifier: probe})
+	started := &startProbe{Client: client, ref: ref}
+	eng, err := engine.New(engine.Options{Client: started, Owner: "+15550100010", Notifier: probe})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(eng.Stop)
 	if err := ref.attach(eng, 0); err != nil {
 		t.Fatal(err)
+	}
+	if !errors.Is(started.atStart, engine.ErrInvalidMedia) {
+		t.Fatalf("an RPC when Start subscribed to the client answered %v, want the engine's own ErrInvalidMedia", started.atStart)
 	}
 	select {
 	case err := <-probe.seen:
