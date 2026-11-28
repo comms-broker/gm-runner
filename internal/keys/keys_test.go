@@ -3,6 +3,8 @@ package keys_test
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -144,7 +146,7 @@ func TestUnwrapRejects(t *testing.T) {
 		{"long key", &fakeKMS{plain: make([]byte, 33)}, []byte("w"), "k", keys.ErrKeySize},
 		{"empty key", &fakeKMS{plain: nil}, []byte("w"), "k", keys.ErrKeySize},
 		{"kms error", &fakeKMS{err: boom}, []byte("w"), "k", boom},
-		{"no wrapped key", &fakeKMS{plain: make([]byte, 32)}, nil, "k", keys.ErrNoWrappedKey},
+		{"no wrapped key", &fakeKMS{plain: make([]byte, 32)}, nil, "k", keys.ErrAccountDeleted},
 		{"no kms key", &fakeKMS{plain: make([]byte, 32)}, []byte("w"), "", keys.ErrMissingID},
 	}
 	for _, c := range cases {
@@ -185,6 +187,39 @@ func TestSubkeyLabels(t *testing.T) {
 			t.Errorf("sealer %q: got %v", label, err)
 		}
 	}
+	if _, err := m.Sealer(keys.LabelLogRedact, "t", "a"); !errors.Is(err, keys.ErrNotSealing) {
+		t.Errorf("log-redact sealer: got %v", err)
+	}
+}
+
+func TestLogRedactSubkey(t *testing.T) {
+	v := loadVectors(t)
+	master := unhex(t, v.MasterKey)
+	m, err := keys.FromBytes(master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := m.Subkey(keys.LabelLogRedact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := rfc5869(master, "commsbroker/v1/log-redact"); !bytes.Equal(sub, want) {
+		t.Fatalf("log-redact subkey %x, want %x", sub, want)
+	}
+	for label, want := range v.Subkeys {
+		if got := rfc5869(master, "commsbroker/v1/"+label); hex.EncodeToString(got) != want {
+			t.Fatalf("reference HKDF disagrees with the %s vector", label)
+		}
+	}
+}
+
+func rfc5869(ikm []byte, info string) []byte {
+	extract := hmac.New(sha256.New, make([]byte, sha256.Size))
+	extract.Write(ikm)
+	expand := hmac.New(sha256.New, extract.Sum(nil))
+	expand.Write([]byte(info))
+	expand.Write([]byte{1})
+	return expand.Sum(nil)
 }
 
 func TestWipe(t *testing.T) {

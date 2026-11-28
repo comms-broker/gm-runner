@@ -17,6 +17,7 @@ import (
 const (
 	LabelInboxSeal   = "inbox-seal"
 	LabelDeviceStore = "device-store"
+	LabelLogRedact   = "log-redact"
 
 	ContextTenant  = "cb:tenant"
 	ContextAccount = "cb:account"
@@ -26,11 +27,12 @@ const (
 )
 
 var (
-	ErrKeySize      = errors.New("keys: account key must be 32 bytes")
-	ErrUnknownLabel = errors.New("keys: unknown subkey label")
-	ErrWiped        = errors.New("keys: account key has been wiped")
-	ErrNoWrappedKey = errors.New("keys: no wrapped key")
-	ErrMissingID    = errors.New("keys: kms key id, tenant id and account id are required")
+	ErrKeySize        = errors.New("keys: account key must be 32 bytes")
+	ErrUnknownLabel   = errors.New("keys: unknown subkey label")
+	ErrNotSealing     = errors.New("keys: this subkey does not seal values")
+	ErrWiped          = errors.New("keys: account key has been wiped")
+	ErrAccountDeleted = errors.New("keys: the account has no wrapped key: it is being deleted")
+	ErrMissingID      = errors.New("keys: kms key id, tenant id and account id are required")
 )
 
 type Decrypter interface {
@@ -49,7 +51,7 @@ type Master struct {
 
 func Unwrap(ctx context.Context, kms Decrypter, wrapped []byte, kmsKeyID, tenantID, accountID string) (*Master, error) {
 	if len(wrapped) == 0 {
-		return nil, ErrNoWrappedKey
+		return nil, ErrAccountDeleted
 	}
 	if kmsKeyID == "" || tenantID == "" || accountID == "" {
 		return nil, ErrMissingID
@@ -84,7 +86,9 @@ func (m *Master) KeyID() [seal.KeyIDSize]byte {
 }
 
 func (m *Master) Subkey(label string) ([]byte, error) {
-	if label != LabelInboxSeal && label != LabelDeviceStore {
+	switch label {
+	case LabelInboxSeal, LabelDeviceStore, LabelLogRedact:
+	default:
 		return nil, ErrUnknownLabel
 	}
 	m.s.mu.RLock()
@@ -100,6 +104,9 @@ func (m *Master) Subkey(label string) ([]byte, error) {
 }
 
 func (m *Master) Sealer(label, tenantID, accountID string) (*seal.Sealer, error) {
+	if label == LabelLogRedact {
+		return nil, ErrNotSealing
+	}
 	sub, err := m.Subkey(label)
 	if err != nil {
 		return nil, err
