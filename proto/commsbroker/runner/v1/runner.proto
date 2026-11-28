@@ -26,7 +26,9 @@ service RunnerService {
   rpc Connect(ConnectRequest) returns (ConnectResponse);
   // Reconnect is the explicit reconnect after a disconnect reason that waits
   // for the tenant (replaced, temporary_ban, cat_refresh, connect_failure,
-  // outdated, phone_unreachable).
+  // outdated). phone_unreachable does not wait for the tenant: the session
+  // recovers on its own when the phone responds again, and Reconnect only
+  // retries sooner.
   rpc Reconnect(ReconnectRequest) returns (ReconnectResponse);
   // Logout unlinks the device and wipes the device store.
   rpc Logout(LogoutRequest) returns (LogoutResponse);
@@ -60,7 +62,8 @@ enum EngineState {
 
 // DisconnectReason is set only with ENGINE_STATE_DISCONNECTED. RESTART_BUDGET
 // is decided by the orchestrator and is listed here so that every component
-// shares one enumeration.
+// shares one enumeration. PHONE_UNREACHABLE does not wait for the tenant: the
+// runner leaves it on its own when the phone responds again.
 enum DisconnectReason {
   DISCONNECT_REASON_UNSPECIFIED = 0;
   DISCONNECT_REASON_LOGGED_OUT = 1;
@@ -155,6 +158,8 @@ enum PairRejection {
   PAIR_REJECTION_ALREADY_PAIRED = 4;
   PAIR_REJECTION_UNSUPPORTED_METHOD = 5;
   PAIR_REJECTION_ENGINE_ERROR = 6;
+  // Another Pair call on this runner is still running.
+  PAIR_REJECTION_IN_PROGRESS = 7;
 }
 
 message PairingRejected {
@@ -242,6 +247,11 @@ enum HistoryRequestStatus {
   // The channel has no on-demand history (Google Messages).
   HISTORY_REQUEST_STATUS_UNSUPPORTED = 2;
   HISTORY_REQUEST_STATUS_NOT_CONNECTED = 3;
+  // Nothing was requested: Send and RequestHistory share the one send slot,
+  // and a send or another request holds it.
+  HISTORY_REQUEST_STATUS_BUSY = 4;
+  // The channel refused the request; nothing was requested.
+  HISTORY_REQUEST_STATUS_REJECTED = 5;
 }
 
 message RequestHistoryResponse {

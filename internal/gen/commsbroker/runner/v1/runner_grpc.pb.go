@@ -53,7 +53,9 @@ type RunnerServiceClient interface {
 	Connect(ctx context.Context, in *ConnectRequest, opts ...grpc.CallOption) (*ConnectResponse, error)
 	// Reconnect is the explicit reconnect after a disconnect reason that waits
 	// for the tenant (replaced, temporary_ban, cat_refresh, connect_failure,
-	// outdated, phone_unreachable).
+	// outdated). phone_unreachable does not wait for the tenant: the session
+	// recovers on its own when the phone responds again, and Reconnect only
+	// retries sooner.
 	Reconnect(ctx context.Context, in *ReconnectRequest, opts ...grpc.CallOption) (*ReconnectResponse, error)
 	// Logout unlinks the device and wipes the device store.
 	Logout(ctx context.Context, in *LogoutRequest, opts ...grpc.CallOption) (*LogoutResponse, error)
@@ -205,7 +207,9 @@ type RunnerServiceServer interface {
 	Connect(context.Context, *ConnectRequest) (*ConnectResponse, error)
 	// Reconnect is the explicit reconnect after a disconnect reason that waits
 	// for the tenant (replaced, temporary_ban, cat_refresh, connect_failure,
-	// outdated, phone_unreachable).
+	// outdated). phone_unreachable does not wait for the tenant: the session
+	// recovers on its own when the phone responds again, and Reconnect only
+	// retries sooner.
 	Reconnect(context.Context, *ReconnectRequest) (*ReconnectResponse, error)
 	// Logout unlinks the device and wipes the device store.
 	Logout(context.Context, *LogoutRequest) (*LogoutResponse, error)

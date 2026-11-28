@@ -134,7 +134,8 @@ func (EngineState) EnumDescriptor() ([]byte, []int) {
 
 // DisconnectReason is set only with ENGINE_STATE_DISCONNECTED. RESTART_BUDGET
 // is decided by the orchestrator and is listed here so that every component
-// shares one enumeration.
+// shares one enumeration. PHONE_UNREACHABLE does not wait for the tenant: the
+// runner leaves it on its own when the phone responds again.
 type DisconnectReason int32
 
 const (
@@ -272,6 +273,8 @@ const (
 	PairRejection_PAIR_REJECTION_ALREADY_PAIRED     PairRejection = 4
 	PairRejection_PAIR_REJECTION_UNSUPPORTED_METHOD PairRejection = 5
 	PairRejection_PAIR_REJECTION_ENGINE_ERROR       PairRejection = 6
+	// Another Pair call on this runner is still running.
+	PairRejection_PAIR_REJECTION_IN_PROGRESS PairRejection = 7
 )
 
 // Enum value maps for PairRejection.
@@ -284,6 +287,7 @@ var (
 		4: "PAIR_REJECTION_ALREADY_PAIRED",
 		5: "PAIR_REJECTION_UNSUPPORTED_METHOD",
 		6: "PAIR_REJECTION_ENGINE_ERROR",
+		7: "PAIR_REJECTION_IN_PROGRESS",
 	}
 	PairRejection_value = map[string]int32{
 		"PAIR_REJECTION_UNSPECIFIED":        0,
@@ -293,6 +297,7 @@ var (
 		"PAIR_REJECTION_ALREADY_PAIRED":     4,
 		"PAIR_REJECTION_UNSUPPORTED_METHOD": 5,
 		"PAIR_REJECTION_ENGINE_ERROR":       6,
+		"PAIR_REJECTION_IN_PROGRESS":        7,
 	}
 )
 
@@ -398,6 +403,11 @@ const (
 	// The channel has no on-demand history (Google Messages).
 	HistoryRequestStatus_HISTORY_REQUEST_STATUS_UNSUPPORTED   HistoryRequestStatus = 2
 	HistoryRequestStatus_HISTORY_REQUEST_STATUS_NOT_CONNECTED HistoryRequestStatus = 3
+	// Nothing was requested: Send and RequestHistory share the one send slot,
+	// and a send or another request holds it.
+	HistoryRequestStatus_HISTORY_REQUEST_STATUS_BUSY HistoryRequestStatus = 4
+	// The channel refused the request; nothing was requested.
+	HistoryRequestStatus_HISTORY_REQUEST_STATUS_REJECTED HistoryRequestStatus = 5
 )
 
 // Enum value maps for HistoryRequestStatus.
@@ -407,12 +417,16 @@ var (
 		1: "HISTORY_REQUEST_STATUS_ACCEPTED",
 		2: "HISTORY_REQUEST_STATUS_UNSUPPORTED",
 		3: "HISTORY_REQUEST_STATUS_NOT_CONNECTED",
+		4: "HISTORY_REQUEST_STATUS_BUSY",
+		5: "HISTORY_REQUEST_STATUS_REJECTED",
 	}
 	HistoryRequestStatus_value = map[string]int32{
 		"HISTORY_REQUEST_STATUS_UNSPECIFIED":   0,
 		"HISTORY_REQUEST_STATUS_ACCEPTED":      1,
 		"HISTORY_REQUEST_STATUS_UNSUPPORTED":   2,
 		"HISTORY_REQUEST_STATUS_NOT_CONNECTED": 3,
+		"HISTORY_REQUEST_STATUS_BUSY":          4,
+		"HISTORY_REQUEST_STATUS_REJECTED":      5,
 	}
 )
 
@@ -3488,7 +3502,7 @@ const file_commsbroker_runner_v1_runner_proto_rawDesc = "" +
 	"\x17PAIR_METHOD_UNSPECIFIED\x10\x00\x12\x14\n" +
 	"\x10PAIR_METHOD_CODE\x10\x01\x12\x12\n" +
 	"\x0ePAIR_METHOD_QR\x10\x02\x12\x1e\n" +
-	"\x1aPAIR_METHOD_GOOGLE_ACCOUNT\x10\x03*\xf7\x01\n" +
+	"\x1aPAIR_METHOD_GOOGLE_ACCOUNT\x10\x03*\x97\x02\n" +
 	"\rPairRejection\x12\x1e\n" +
 	"\x1aPAIR_REJECTION_UNSPECIFIED\x10\x00\x12!\n" +
 	"\x1dPAIR_REJECTION_OWNER_MISMATCH\x10\x01\x12\x1a\n" +
@@ -3496,7 +3510,8 @@ const file_commsbroker_runner_v1_runner_proto_rawDesc = "" +
 	"\x18PAIR_REJECTION_CANCELLED\x10\x03\x12!\n" +
 	"\x1dPAIR_REJECTION_ALREADY_PAIRED\x10\x04\x12%\n" +
 	"!PAIR_REJECTION_UNSUPPORTED_METHOD\x10\x05\x12\x1f\n" +
-	"\x1bPAIR_REJECTION_ENGINE_ERROR\x10\x06*\xd6\x01\n" +
+	"\x1bPAIR_REJECTION_ENGINE_ERROR\x10\x06\x12\x1e\n" +
+	"\x1aPAIR_REJECTION_IN_PROGRESS\x10\a*\xd6\x01\n" +
 	"\vSendOutcome\x12\x1c\n" +
 	"\x18SEND_OUTCOME_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11SEND_OUTCOME_SENT\x10\x01\x12\x19\n" +
@@ -3504,12 +3519,14 @@ const file_commsbroker_runner_v1_runner_proto_rawDesc = "" +
 	"\x14SEND_OUTCOME_UNKNOWN\x10\x03\x12\x1e\n" +
 	"\x1aSEND_OUTCOME_NOT_CONNECTED\x10\x04\x12&\n" +
 	"\"SEND_OUTCOME_RECIPIENT_UNAVAILABLE\x10\x05\x12\x15\n" +
-	"\x11SEND_OUTCOME_BUSY\x10\x06*\xb5\x01\n" +
+	"\x11SEND_OUTCOME_BUSY\x10\x06*\xfb\x01\n" +
 	"\x14HistoryRequestStatus\x12&\n" +
 	"\"HISTORY_REQUEST_STATUS_UNSPECIFIED\x10\x00\x12#\n" +
 	"\x1fHISTORY_REQUEST_STATUS_ACCEPTED\x10\x01\x12&\n" +
 	"\"HISTORY_REQUEST_STATUS_UNSUPPORTED\x10\x02\x12(\n" +
-	"$HISTORY_REQUEST_STATUS_NOT_CONNECTED\x10\x03*\x9a\x01\n" +
+	"$HISTORY_REQUEST_STATUS_NOT_CONNECTED\x10\x03\x12\x1f\n" +
+	"\x1bHISTORY_REQUEST_STATUS_BUSY\x10\x04\x12#\n" +
+	"\x1fHISTORY_REQUEST_STATUS_REJECTED\x10\x05*\x9a\x01\n" +
 	"\tMediaKind\x12\x1a\n" +
 	"\x16MEDIA_KIND_UNSPECIFIED\x10\x00\x12\x14\n" +
 	"\x10MEDIA_KIND_IMAGE\x10\x01\x12\x14\n" +
