@@ -6,7 +6,7 @@ GOLANGCI_LINT ?= $(shell command -v golangci-lint 2>/dev/null || echo $(GOBIN)/g
 GEN_PREFIX := github.com/comms-broker/gm-runner/internal/gen
 export PATH := $(GOBIN):$(PATH)
 
-CONFORMANCE := go test -count=1 -tags conformance -v -run TestConformance ./conformance/
+CONFORMANCE := go test -count=1 -v -run TestConformance ./conformance/
 
 .PHONY: check build vet test lint proto proto-check image memory conformance conformance-image
 
@@ -17,7 +17,6 @@ build:
 
 vet:
 	go vet ./...
-	go vet -tags conformance ./conformance/
 
 test:
 	go test -race -count=1 ./...

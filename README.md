@@ -144,7 +144,7 @@ make conformance-image           # builds the image, then runs every case agains
 CB_CONFORMANCE_BIN=bin/gm-runner make conformance   # an existing binary
 ```
 
-The profile carries the build tag `conformance`, so `go test ./...` does not run the suite; it does run `TestMirrorMatchesItsManifest`, which fails when a mirrored file differs from `conformance/MIRROR`. The mirror is not edited here. A change the suite needs for Google Messages goes to comms.broker first; then take the new version:
+`go test ./...`, and so `make check`, runs the suite too (binary mode, Docker required) next to `TestMirrorMatchesItsManifest`, which fails when a mirrored file differs from `conformance/MIRROR`; `make conformance` runs the suite alone. The mirror is not edited here. A change the suite needs for Google Messages goes to comms.broker first; then take the new version:
 
 ```sh
 hack/sync-conformance.sh /path/to/comms.broker
