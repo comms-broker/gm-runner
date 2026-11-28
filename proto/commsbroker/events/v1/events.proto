@@ -1,0 +1,131 @@
+// Copyright 2026 comms.broker
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto3";
+
+package commsbroker.events.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "commsbroker/events/v1;eventsv1";
+
+// Event is the one envelope on every bus. On the wire it is JSON: the
+// canonical proto3 JSON mapping with the original (snake_case) field names,
+// unset fields omitted and timestamps as RFC 3339 strings. The oneof member
+// that is set agrees with type.
+//
+// Message events travel on SQS FIFO with the message group id
+// "<account_id>:<chat_ref>" and the deduplication id of Event.id. Engine and
+// pairing events travel on EventBridge with source "commsbroker.runner" (or
+// "commsbroker.core"), detail-type Event.type and the JSON as detail.
+//
+// No event carries message text, a pairing secret, a token or a canonical
+// chat identifier. Consumers load message content from the archive.
+message Event {
+  // "evt_" and 32 hexadecimal digits; stable across redelivery.
+  string id = 1;
+  // "message.stored", "message.edited", "message.revoked", "engine.state",
+  // "pairing.code", "pairing.qr", "pairing.succeeded", "pairing.rejected",
+  // "send.outcome" or "webhook.paused".
+  string type = 2;
+  google.protobuf.Timestamp time = 3;
+  string tenant_id = 4;
+  string account_id = 5;
+  oneof data {
+    MessageStored message_stored = 10;
+    MessageEdited message_edited = 11;
+    MessageRevoked message_revoked = 12;
+    EngineStateChanged engine_state = 13;
+    PairingCodeIssued pairing_code = 14;
+    PairingQRIssued pairing_qr = 15;
+    PairingSucceeded pairing_succeeded = 16;
+    PairingRejected pairing_rejected = 17;
+    SendOutcome send_outcome = 18;
+    WebhookPaused webhook_paused = 19;
+  }
+}
+
+// MessagePointer names one archived message at one change.
+message MessagePointer {
+  // The chat's public reference, 32 hexadecimal digits.
+  string chat_ref = 1;
+  // The archive's sequence number of the message, as a decimal string.
+  string message_seq = 2;
+  // The account's change number this event reports, as a decimal string.
+  string change_no = 3;
+  // "live" or "history".
+  string origin = 4;
+  // "text", "media", "reaction", "poll_update" or "other".
+  string kind = 5;
+  bool from_me = 6;
+}
+
+message MessageStored {
+  MessagePointer message = 1;
+}
+
+message MessageEdited {
+  MessagePointer message = 1;
+}
+
+message MessageRevoked {
+  MessagePointer message = 1;
+}
+
+message EngineStateChanged {
+  // "unpaired", "connecting", "connected" or "disconnected".
+  string state = 1;
+  // With "disconnected": "logged_out", "replaced", "temporary_ban",
+  // "cat_refresh", "connect_failure", "owner_mismatch", "phone_unreachable",
+  // "outdated" or "restart_budget".
+  string reason = 2;
+  bool paired = 3;
+  google.protobuf.Timestamp ban_expires_at = 4;
+  // The runner build that reported the state.
+  string runner_version = 5;
+}
+
+// PairingCodeIssued says that a code was shown to the caller. It never
+// carries the code.
+message PairingCodeIssued {
+  google.protobuf.Timestamp expires_at = 1;
+}
+
+// PairingQRIssued says that a QR payload was shown to the caller. It never
+// carries the payload.
+message PairingQRIssued {
+  google.protobuf.Timestamp expires_at = 1;
+}
+
+message PairingSucceeded {}
+
+message PairingRejected {
+  // "owner_mismatch", "timeout", "cancelled", "already_paired",
+  // "unsupported_method" or "engine_error".
+  string reason = 1;
+}
+
+message SendOutcome {
+  // "snd_" and 16 hexadecimal digits.
+  string send_id = 1;
+  // The 8-character id of the client that sent.
+  string client_id = 2;
+  string chat_ref = 3;
+  // "sent", "rejected", "unknown" or "failed".
+  string outcome = 4;
+  // With "rejected" or "failed": a stable reason code.
+  string reason = 5;
+  // The archive's sequence number of the sent message once stored.
+  string message_seq = 6;
+}
+
+message WebhookPaused {
+  // "wh_" and 16 hexadecimal digits.
+  string webhook_id = 1;
+  string client_id = 2;
+  // "delivery_failed_24h".
+  string reason = 3;
+  google.protobuf.Timestamp failing_since = 4;
+  // The change number the webhook had reached.
+  string cursor = 5;
+}

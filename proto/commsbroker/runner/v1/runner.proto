@@ -1,0 +1,453 @@
+// Copyright 2026 comms.broker
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto3";
+
+package commsbroker.runner.v1;
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "commsbroker/runner/v1;runnerv1";
+
+// RunnerService is served by one session runner process, which holds exactly
+// one protocol session for one account. Callers are the gateway and the
+// control plane. Every call carries the metadata key "authorization" with the
+// value "Bearer <runner token>"; see docs/engineering/runner-contract.md.
+//
+// A runner never sends presence, read receipts, typing indicators or media
+// retry receipts, and this service has no call that could ask for one.
+service RunnerService {
+  // Pair links the device. The stream carries the pairing secret (code or QR
+  // payload) to the caller and nowhere else, then ends with succeeded or
+  // rejected. The runner must not log, store or publish the secret.
+  rpc Pair(PairRequest) returns (stream PairResponse);
+  // Connect opens the session of a paired device. It is idempotent.
+  rpc Connect(ConnectRequest) returns (ConnectResponse);
+  // Reconnect is the explicit reconnect after a disconnect reason that waits
+  // for the tenant (replaced, temporary_ban, cat_refresh, connect_failure,
+  // outdated, phone_unreachable).
+  rpc Reconnect(ReconnectRequest) returns (ReconnectResponse);
+  // Logout unlinks the device and wipes the device store.
+  rpc Logout(LogoutRequest) returns (LogoutResponse);
+  // Send sends one text message. One send runs at a time per runner.
+  rpc Send(SendRequest) returns (SendResponse);
+  // RequestHistory asks the phone for older messages of one chat.
+  rpc RequestHistory(RequestHistoryRequest) returns (RequestHistoryResponse);
+  // FetchMedia streams one attachment's plaintext bytes.
+  rpc FetchMedia(FetchMediaRequest) returns (stream FetchMediaResponse);
+  // GetState reports the engine state.
+  rpc GetState(GetStateRequest) returns (GetStateResponse);
+  // Version reports the runner build and protocol version.
+  rpc Version(VersionRequest) returns (VersionResponse);
+}
+
+enum Channel {
+  CHANNEL_UNSPECIFIED = 0;
+  // WhatsApp personal account; canonical id prefix "wa:".
+  CHANNEL_WA = 1;
+  // Google Messages personal account; canonical id prefix "gm:".
+  CHANNEL_GM = 2;
+}
+
+enum EngineState {
+  ENGINE_STATE_UNSPECIFIED = 0;
+  ENGINE_STATE_UNPAIRED = 1;
+  ENGINE_STATE_CONNECTING = 2;
+  ENGINE_STATE_CONNECTED = 3;
+  ENGINE_STATE_DISCONNECTED = 4;
+}
+
+// DisconnectReason is set only with ENGINE_STATE_DISCONNECTED. RESTART_BUDGET
+// is decided by the orchestrator and is listed here so that every component
+// shares one enumeration.
+enum DisconnectReason {
+  DISCONNECT_REASON_UNSPECIFIED = 0;
+  DISCONNECT_REASON_LOGGED_OUT = 1;
+  DISCONNECT_REASON_REPLACED = 2;
+  DISCONNECT_REASON_TEMPORARY_BAN = 3;
+  DISCONNECT_REASON_CAT_REFRESH = 4;
+  DISCONNECT_REASON_CONNECT_FAILURE = 5;
+  DISCONNECT_REASON_OWNER_MISMATCH = 6;
+  DISCONNECT_REASON_PHONE_UNREACHABLE = 7;
+  DISCONNECT_REASON_OUTDATED = 8;
+  DISCONNECT_REASON_RESTART_BUDGET = 9;
+}
+
+message EngineStatus {
+  EngineState state = 1;
+  DisconnectReason reason = 2;
+  bool paired = 3;
+  // The linked identity in canonical form without the channel prefix, for
+  // example "15550100001@s.whatsapp.net". Empty while unpaired.
+  string identity = 4;
+  google.protobuf.Timestamp since = 5;
+  // Set with DISCONNECT_REASON_TEMPORARY_BAN when the channel names an end.
+  google.protobuf.Timestamp ban_expires_at = 6;
+  // True only when a Send would be attempted now.
+  bool accepting_sends = 7;
+  // Events received but not yet written to the inbox.
+  uint32 pending_events = 8;
+}
+
+enum PairMethod {
+  PAIR_METHOD_UNSPECIFIED = 0;
+  // WhatsApp: an 8-character code typed on the phone.
+  PAIR_METHOD_CODE = 1;
+  // Google Messages: a QR payload scanned by the phone.
+  PAIR_METHOD_QR = 2;
+  // Google Messages: pairing through the user's Google account. The phone
+  // shows an emoji, the stream carries the same one in PairingConfirmation,
+  // and the user confirms it on the phone.
+  PAIR_METHOD_GOOGLE_ACCOUNT = 3;
+}
+
+message PairRequest {
+  PairMethod method = 1;
+  // The account's expected number in E.164 digits without "+". The runner
+  // refuses any other identity with PAIR_REJECTION_OWNER_MISMATCH.
+  string expected_number = 2;
+  // Secret. With PAIR_METHOD_GOOGLE_ACCOUNT only: the cookies of the user's
+  // signed-in Google session, by name. The runner keeps them only inside the
+  // sealed device store and must not log or publish them.
+  map<string, string> google_cookies = 3;
+}
+
+message PairResponse {
+  oneof event {
+    PairingCode code = 1;
+    PairingQR qr = 2;
+    PairingConfirmation confirmation = 3;
+    PairingSucceeded succeeded = 4;
+    PairingRejected rejected = 5;
+  }
+}
+
+message PairingCode {
+  // Secret. Relay to the caller only.
+  string code = 1;
+  google.protobuf.Timestamp expires_at = 2;
+}
+
+message PairingQR {
+  // Secret. Relay to the caller only. A stream may carry several, each
+  // replacing the last.
+  string payload = 1;
+  google.protobuf.Timestamp expires_at = 2;
+}
+
+// PairingConfirmation carries the emoji the phone shows for a stored Google
+// session, which the user confirms on the phone.
+message PairingConfirmation {
+  string emoji = 1;
+  google.protobuf.Timestamp expires_at = 2;
+}
+
+message PairingSucceeded {
+  string identity = 1;
+}
+
+enum PairRejection {
+  PAIR_REJECTION_UNSPECIFIED = 0;
+  PAIR_REJECTION_OWNER_MISMATCH = 1;
+  PAIR_REJECTION_TIMEOUT = 2;
+  PAIR_REJECTION_CANCELLED = 3;
+  PAIR_REJECTION_ALREADY_PAIRED = 4;
+  PAIR_REJECTION_UNSUPPORTED_METHOD = 5;
+  PAIR_REJECTION_ENGINE_ERROR = 6;
+}
+
+message PairingRejected {
+  PairRejection reason = 1;
+}
+
+message ConnectRequest {}
+
+message ConnectResponse {
+  EngineStatus status = 1;
+}
+
+message ReconnectRequest {}
+
+message ReconnectResponse {
+  EngineStatus status = 1;
+}
+
+message LogoutRequest {}
+
+message LogoutResponse {
+  EngineStatus status = 1;
+}
+
+message SendRequest {
+  // The core's handle for this send, "snd_" and 16 hexadecimal digits. The
+  // runner derives the wire message id from it deterministically, so a retry
+  // of the same send_id reuses the same wire id and the recipient sees one
+  // message.
+  string send_id = 1;
+  // Canonical chat id with the channel prefix.
+  string chat = 2;
+  string text = 3;
+  SendQuote quote = 4;
+  // The chat's disappearing-message timer to carry, zero for none.
+  google.protobuf.Duration expiration = 5;
+}
+
+message SendQuote {
+  string message_id = 1;
+  string participant = 2;
+  string text = 3;
+}
+
+enum SendOutcome {
+  SEND_OUTCOME_UNSPECIFIED = 0;
+  SEND_OUTCOME_SENT = 1;
+  // The channel refused the message; nothing was delivered.
+  SEND_OUTCOME_REJECTED = 2;
+  // Whether the channel received the message is not known. The core does not
+  // retry on its own; the echo of the wire id settles it.
+  SEND_OUTCOME_UNKNOWN = 3;
+  // Nothing was sent: the engine is not connected.
+  SEND_OUTCOME_NOT_CONNECTED = 4;
+  // Nothing was sent: the recipient cannot be reached from this account.
+  SEND_OUTCOME_RECIPIENT_UNAVAILABLE = 5;
+  // Nothing was sent: another send is in progress.
+  SEND_OUTCOME_BUSY = 6;
+}
+
+message SendResponse {
+  SendOutcome outcome = 1;
+  // The wire message id, set for SENT and UNKNOWN.
+  string message_id = 2;
+  string chat = 3;
+  string sender = 4;
+  google.protobuf.Timestamp timestamp = 5;
+  // The channel's rejection code, zero when it gave none.
+  int32 rejection_code = 6;
+}
+
+message RequestHistoryRequest {
+  string chat = 1;
+  // The oldest message the archive holds for the chat.
+  string anchor_message_id = 2;
+  bool anchor_from_me = 3;
+  google.protobuf.Timestamp anchor_time = 4;
+  // 1 to 50.
+  uint32 count = 5;
+}
+
+enum HistoryRequestStatus {
+  HISTORY_REQUEST_STATUS_UNSPECIFIED = 0;
+  HISTORY_REQUEST_STATUS_ACCEPTED = 1;
+  // The channel has no on-demand history (Google Messages).
+  HISTORY_REQUEST_STATUS_UNSUPPORTED = 2;
+  HISTORY_REQUEST_STATUS_NOT_CONNECTED = 3;
+}
+
+message RequestHistoryResponse {
+  HistoryRequestStatus status = 1;
+  // Set when accepted; the resulting history blob row carries the same id.
+  string request_id = 2;
+}
+
+enum MediaKind {
+  MEDIA_KIND_UNSPECIFIED = 0;
+  MEDIA_KIND_IMAGE = 1;
+  MEDIA_KIND_VIDEO = 2;
+  MEDIA_KIND_AUDIO = 3;
+  MEDIA_KIND_DOCUMENT = 4;
+  MEDIA_KIND_STICKER = 5;
+}
+
+message FetchMediaRequest {
+  string message_id = 1;
+  string chat = 2;
+  string sender = 3;
+  MediaKind kind = 4;
+  // The length the message declared. The runner refuses a descriptor that
+  // names another.
+  uint64 declared_bytes = 5;
+  // The opaque descriptor the runner put in MediaInfo.descriptor.
+  bytes descriptor = 6;
+  // The stream is cut with RESOURCE_EXHAUSTED past this many bytes.
+  uint64 max_bytes = 7;
+}
+
+message FetchMediaResponse {
+  oneof part {
+    FetchMediaHeader header = 1;
+    bytes chunk = 2;
+    FetchMediaTrailer trailer = 3;
+  }
+}
+
+message FetchMediaHeader {
+  uint64 size = 1;
+  // The MIME type the message declared; not trusted by the core.
+  string declared_type = 2;
+}
+
+message FetchMediaTrailer {
+  // SHA-256 of the plaintext bytes streamed.
+  bytes sha256 = 1;
+}
+
+message GetStateRequest {}
+
+message GetStateResponse {
+  EngineStatus status = 1;
+}
+
+message VersionRequest {}
+
+message VersionResponse {
+  // Runner build version and commit.
+  string version = 1;
+  string commit = 2;
+  Channel channel = 3;
+  // "whatsmeow", "libgm" or "fake".
+  string engine = 4;
+  // The channel protocol version in use, for example "2.3000.1023".
+  string protocol_version = 5;
+  // Where the runner's source is published.
+  string source_url = 6;
+  string license = 7;
+}
+
+// InboxEnvelope is the plaintext of one inbox row. The runner seals its
+// binary encoding and inserts it before it acknowledges the event to the
+// channel; the core applies rows in seq order.
+message InboxEnvelope {
+  // Envelope version, 1.
+  uint32 v = 1;
+  oneof event {
+    Message message = 2;
+    Group group = 3;
+    ContactName contact = 4;
+    IdentityLink identity = 5;
+    PushName push_name = 6;
+  }
+}
+
+enum MessageKind {
+  MESSAGE_KIND_UNSPECIFIED = 0;
+  MESSAGE_KIND_TEXT = 1;
+  MESSAGE_KIND_MEDIA = 2;
+  MESSAGE_KIND_REACTION = 3;
+  MESSAGE_KIND_POLL_UPDATE = 4;
+  // Replaces the text of the message named by target.
+  MESSAGE_KIND_EDIT = 5;
+  // Revokes the message named by target.
+  MESSAGE_KIND_REVOKE = 6;
+  MESSAGE_KIND_OTHER = 7;
+}
+
+enum MessageOrigin {
+  MESSAGE_ORIGIN_UNSPECIFIED = 0;
+  MESSAGE_ORIGIN_LIVE = 1;
+  MESSAGE_ORIGIN_HISTORY = 2;
+}
+
+// Message is one channel message in channel-neutral form. Chat and user
+// identifiers are canonical and carry the channel prefix ("wa:", "gm:").
+message Message {
+  string chat = 1;
+  string id = 2;
+  string sender = 3;
+  // The sender's other identifier when the channel gave one (WhatsApp LID or
+  // phone number; Google Messages RCS or SMS participant).
+  string sender_alt = 4;
+  string recipient_alt = 5;
+  // "pn" or "lid" for WhatsApp, empty otherwise.
+  string addressing = 6;
+  bool from_me = 7;
+  google.protobuf.Timestamp timestamp = 8;
+  string push_name = 9;
+  MessageKind kind = 10;
+  string text = 11;
+  MediaInfo media = 12;
+  MessageKey target = 13;
+  Reply reply = 14;
+  google.protobuf.Duration expiration = 15;
+  MessageOrigin origin = 16;
+}
+
+message MediaInfo {
+  // The declared MIME type.
+  string type = 1;
+  MediaKind kind = 2;
+  // "gif", "video_note", "voice_note", "animated" or "lottie"; empty for none.
+  string variant = 3;
+  uint64 declared_bytes = 4;
+  // Opaque to the core, at most 1503 bytes: whatever the runner needs to
+  // fetch the attachment later. The core seals it and passes it back in
+  // FetchMediaRequest.descriptor.
+  bytes descriptor = 5;
+}
+
+message MessageKey {
+  string chat = 1;
+  bool from_me = 2;
+  string id = 3;
+  string participant = 4;
+}
+
+message Reply {
+  string id = 1;
+  string participant = 2;
+  string chat = 3;
+  string text = 4;
+}
+
+message Participant {
+  string user = 1;
+  bool admin = 2;
+}
+
+message Group {
+  string chat = 1;
+  string subject = 2;
+  // The full member list when the channel sent one.
+  repeated Participant members = 3;
+  repeated Participant joined = 4;
+  repeated string left = 5;
+  google.protobuf.Timestamp timestamp = 6;
+  MessageOrigin origin = 7;
+}
+
+// ContactName is the name the owner saved for a contact.
+message ContactName {
+  string user = 1;
+  string full_name = 2;
+  string first_name = 3;
+}
+
+// PushName is the name a user set on their own profile.
+message PushName {
+  string user = 1;
+  string push_name = 2;
+  MessageOrigin origin = 3;
+}
+
+// IdentityLink says that from_id is now known as to_id: a WhatsApp phone
+// number and its LID, or a Google Messages SMS participant and its RCS
+// identity. The core re-keys chats and messages accordingly.
+message IdentityLink {
+  string from_id = 1;
+  string to_id = 2;
+  // "sender_alt", "recipient_alt", "history", "self" or "rcs_fallback".
+  string source = 3;
+}
+
+// HistoryRecord is one record of a history blob in object storage. A blob is
+// a gzip stream of records, each preceded by its length as an unsigned
+// varint; its history_blobs row names the format "cb-history-v1".
+message HistoryRecord {
+  oneof record {
+    Group conversation = 1;
+    Message message = 2;
+    IdentityLink identity = 3;
+    PushName push_name = 4;
+    ContactName contact = 5;
+  }
+}
