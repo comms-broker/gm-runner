@@ -1,0 +1,107 @@
+version: "2"
+
+run:
+  timeout: 5m
+  relative-path-mode: gomod
+
+linters:
+  default: none
+  enable:
+    - bodyclose
+    - copyloopvar
+    - depguard
+    - errcheck
+    - errorlint
+    - forbidigo
+    - gosec
+    - govet
+    - ineffassign
+    - misspell
+    - nilerr
+    - noctx
+    - revive
+    - staticcheck
+    - unconvert
+    - unparam
+    - unused
+  settings:
+    depguard:
+      rules:
+        protocol-confinement:
+          files:
+            - $all
+            - "!${base-path}/internal/gm/**"
+          deny:
+            - pkg: go.mau.fi/mautrix-gmessages
+              desc: libgm and gmproto are confined to internal/gm
+            - pkg: maunium.net/go/mautrix
+              desc: the runner is Matrix-free
+        fake-offline:
+          files:
+            - ${base-path}/internal/fake/**
+          deny:
+            - pkg: net/http
+              desc: the fake client makes no network calls
+            - pkg: net$
+              desc: the fake client makes no network calls
+    forbidigo:
+      forbid:
+        - pattern: ^(fmt\.Print.*|print|println)$
+          msg: log through log/slog with the redacting handler instead
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+        - shadow
+    gosec:
+      excludes:
+        - G104
+    revive:
+      rules:
+        - name: blank-imports
+        - name: context-as-argument
+        - name: context-keys-type
+        - name: dot-imports
+        - name: error-naming
+        - name: error-return
+        - name: error-strings
+        - name: errorf
+        - name: increment-decrement
+        - name: indent-error-flow
+        - name: package-comments
+        - name: range
+        - name: receiver-naming
+        - name: time-naming
+        - name: unexported-return
+        - name: unreachable-code
+        - name: var-declaration
+        - name: var-naming
+        - name: early-return
+        - name: superfluous-else
+        - name: defer
+        - name: unconditional-recursion
+        - name: identical-branches
+        - name: waitgroup-by-value
+        - name: atomic
+  exclusions:
+    generated: strict
+    presets:
+      - std-error-handling
+    rules:
+      - path: _test\.go
+        linters:
+          - gosec
+          - unparam
+          - nilerr
+          - errcheck
+          - bodyclose
+          - noctx
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/comms-broker/gm-runner

@@ -1,0 +1,56 @@
+gm-runner
+Copyright (C) 2026 the comms.broker authors
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU Affero General Public License version 3 or (at your
+option) any later version. See LICENSE.
+
+Source: https://github.com/comms-broker/gm-runner
+
+
+Third-party code linked into this program
+------------------------------------------
+
+libgm (go.mau.fi/mautrix-gmessages/pkg/libgm, module go.mau.fi/mautrix-gmessages
+v0.2611.0), Copyright (C) 2024 Tulir Asokan and contributors, licensed under the
+GNU Affero General Public License version 3 or later. It is used unmodified as
+a Go module dependency and is imported only by internal/gm. Source:
+https://github.com/mautrix/gmessages
+
+go.mau.fi/util (v0.11.1), Copyright (C) Tulir Asokan, licensed under the
+Mozilla Public License 2.0; linked as a transitive dependency of libgm.
+
+
+Files carried from WaWarden
+---------------------------
+
+The following files originate from WaWarden (github.com/dortort/wawarden,
+commit 5f7c4af), licensed under the GNU General Public License version 3 or
+later, which permits combining them into this AGPL-3.0 work. Every carried
+file was modified for this repository: import paths now point at
+github.com/comms-broker/gm-runner and metric names use the commsbroker_ prefix;
+further changes are listed per file.
+
+  internal/safego/safego.go
+      from internal/safego/safego.go; adds Call, which converts a recovered
+      panic into ErrPanicked, and matches http.ErrAbortHandler with errors.Is.
+  internal/safego/safego_test.go
+      from internal/safego/safego_test.go; adds a test for Call and replaces
+      identity comparisons of errors with errors.Is.
+  internal/safego/report_test.go
+      from internal/safego/report_test.go; the panic value is a synthetic
+      gm: participant id instead of a WhatsApp JID.
+  internal/metrics/metrics.go
+      from internal/metrics/metrics.go; the CloudWatch EMF reader is removed.
+  internal/metrics/metrics_test.go
+      from internal/metrics/metrics_test.go; metric names renamed.
+  internal/buildinfo/buildinfo.go
+      from internal/buildinfo/buildinfo.go; the dev/release flavour is
+      removed and the protocol library version and the source URL are added.
+  internal/buildinfo/buildinfo_test.go
+      from internal/buildinfo/buildinfo_test.go; rewritten around the new
+      fields.
+
+Everything else in this repository was written for gm-runner. It was not
+copied from the mautrix-gmessages bridge connector (pkg/connector), which was
+read only to learn how libgm is driven.

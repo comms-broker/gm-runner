@@ -1,0 +1,5 @@
+.omc/
+bin/
+*.test
+*.out
+.env
