@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,6 +24,8 @@ import (
 const (
 	sessionVersion = 1
 	selfKey        = "self"
+	pingPrefix     = "ping"
+	pongDelay      = 300 * time.Millisecond
 )
 
 var (
@@ -78,6 +81,7 @@ type mediaFixture struct {
 
 type connection struct {
 	epoch  uint64
+	ctx    context.Context
 	cancel context.CancelFunc
 	done   chan struct{}
 }
@@ -226,7 +230,7 @@ func (c *Client) Connect(ctx context.Context, epoch uint64) error {
 		return engine.ErrClientOutdated
 	}
 	connCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	conn := &connection{epoch: epoch, cancel: cancel, done: make(chan struct{})}
+	conn := &connection{epoch: epoch, ctx: connCtx, cancel: cancel, done: make(chan struct{})}
 	c.mu.Lock()
 	if c.conn != nil || !c.paired {
 		c.mu.Unlock()
@@ -643,7 +647,22 @@ func (c *Client) Send(ctx context.Context, req engine.SendRequest) (engine.Sent,
 			c.emit(echo)
 		}
 	})
+	if c.script.Pong && strings.HasPrefix(req.Text, pingPrefix) {
+		safego.Go("fake.pong", func() { c.pong(conn, conv, req) })
+	}
 	return engine.Sent{ID: req.ID, Chat: req.Chat, Timestamp: now}, nil
+}
+
+func (c *Client) pong(conn *connection, conv *ConversationStep, req engine.SendRequest) {
+	if !pause(conn.ctx, pongDelay) || !c.current(conn) {
+		return
+	}
+	sender, key := c.sender(conv.ID, conv.Participants[0].Address, false)
+	text := "pong: " + req.Text
+	c.emit(engine.Message{
+		Chat: req.Chat, ID: "fake-pong-" + req.ID, Sender: sender, SenderKey: key, Timestamp: time.Now().UTC(),
+		Protocol: c.protocol(conv.ID), Text: text, Fingerprint: fingerprint(text, ""),
+	})
 }
 
 func (c *Client) FetchMedia(ctx context.Context, m engine.Media) (io.ReadCloser, error) {

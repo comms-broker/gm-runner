@@ -71,6 +71,7 @@ type Script struct {
 	ConnectFailures int         `json:"connect_failures,omitempty"`
 	NewerVersion    bool        `json:"newer_version,omitempty"`
 	Send            *SendScript `json:"send,omitempty"`
+	Pong            bool        `json:"pong,omitempty"`
 	Steps           []Step      `json:"steps"`
 }
 

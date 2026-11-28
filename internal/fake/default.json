@@ -1,4 +1,5 @@
 {
+  "pong": true,
   "steps": [
     {"conversation": {"id": "1001", "name": "Alice Example", "rcs": true, "participants": [{"address": "+15550100021", "name": "Alice Example"}]}},
     {"conversation": {"id": "1002", "name": "Bob Example", "participants": [{"address": "+15550100022", "name": "Bob Example"}]}},
