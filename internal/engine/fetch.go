@@ -25,9 +25,8 @@ type guardedReader struct {
 	closed bool
 }
 
-func newGuardedReader(body io.ReadCloser, cancel context.CancelFunc, clock Clock, limits MediaLimits) *guardedReader {
+func newGuardedReader(body io.ReadCloser, cancel context.CancelFunc, clock Clock, deadline <-chan time.Time, limits MediaLimits) *guardedReader {
 	g := &guardedReader{body: body, cancel: cancel, limit: limits.MaxBytes, progress: make(chan struct{}, 1), done: make(chan struct{})}
-	deadline := clock.After(limits.Deadline)
 	go g.watch(clock, deadline, limits)
 	return g
 }

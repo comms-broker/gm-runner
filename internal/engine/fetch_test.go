@@ -184,3 +184,56 @@ func TestFetchMediaPreconditions(t *testing.T) {
 		t.Fatal("a client error was swallowed")
 	}
 }
+
+func TestFetchMediaDeadlineBoundsOpening(t *testing.T) {
+	h := connectedHarness(t)
+	release := make(chan struct{})
+	body := newBlockingBody(nil)
+	h.c.mu.Lock()
+	h.c.fetchFn = func(context.Context, engine.Media) (io.ReadCloser, error) {
+		<-release
+		return body, nil
+	}
+	h.c.mu.Unlock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.e.FetchMedia(context.Background(), media(t, 3), engine.MediaLimits{Deadline: 5 * time.Second})
+		done <- err
+	}()
+	h.clock.WaitTimer(t, 5*time.Second)
+	h.clock.Advance(5 * time.Second)
+	select {
+	case err := <-done:
+		if !errors.Is(err, engine.ErrMediaDeadline) {
+			t.Fatalf("FetchMedia = %v, want ErrMediaDeadline", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("FetchMedia stayed blocked past its deadline while the download was opening")
+	}
+	close(release)
+	select {
+	case <-body.closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a body that opened after the deadline was not closed")
+	}
+}
+
+func TestFetchMediaCallerCancelsWhileOpening(t *testing.T) {
+	h := connectedHarness(t)
+	h.c.mu.Lock()
+	h.c.fetchFn = func(ctx context.Context, _ engine.Media) (io.ReadCloser, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	h.c.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.e.FetchMedia(ctx, media(t, 3), engine.MediaLimits{})
+		done <- err
+	}()
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("FetchMedia = %v, want context.Canceled", err)
+	}
+}

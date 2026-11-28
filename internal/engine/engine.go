@@ -364,21 +364,49 @@ func (e *Engine) FetchMedia(ctx context.Context, m Media, limits MediaLimits) (i
 		return nil, ErrNotConnected
 	}
 	fctx, cancel := context.WithCancel(ctx)
-	var body io.ReadCloser
-	err := safego.Call("engine.media", func() error {
-		var err error
-		body, err = e.client.FetchMedia(fctx, m)
-		return err
+	deadline := e.clock.After(limits.Deadline)
+	result := make(chan openedMedia, 1)
+	safego.Go("engine.media_open", func() {
+		var r openedMedia
+		r.err = safego.Call("engine.media", func() error {
+			var err error
+			r.body, err = e.client.FetchMedia(fctx, m)
+			return err
+		})
+		result <- r
 	})
-	if err != nil {
+	var r openedMedia
+	select {
+	case r = <-result:
+	case <-deadline:
 		cancel()
-		return nil, err
+		go discardOpened(result)
+		return nil, ErrMediaDeadline
+	case <-ctx.Done():
+		cancel()
+		go discardOpened(result)
+		return nil, ctx.Err()
 	}
-	if body == nil {
+	switch {
+	case r.err != nil:
+		cancel()
+		return nil, r.err
+	case r.body == nil:
 		cancel()
 		return nil, ErrInvalidMedia
 	}
-	return newGuardedReader(body, cancel, e.clock, limits), nil
+	return newGuardedReader(r.body, cancel, e.clock, deadline, limits), nil
+}
+
+type openedMedia struct {
+	body io.ReadCloser
+	err  error
+}
+
+func discardOpened(result <-chan openedMedia) {
+	if r := <-result; r.body != nil {
+		_ = r.body.Close()
+	}
 }
 
 func (e *Engine) call(fn func()) bool {
