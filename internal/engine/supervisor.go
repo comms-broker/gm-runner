@@ -1,0 +1,654 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+	"time"
+
+	"github.com/comms-broker/gm-runner/internal/safego"
+)
+
+type connPhase uint8
+
+const (
+	connNone connPhase = iota
+	connDialing
+	connUp
+)
+
+type ownerCheck uint8
+
+const (
+	ownerNone ownerCheck = iota
+	ownerPending
+	ownerVerified
+	ownerFailed
+)
+
+type pairingAttempt struct {
+	epoch     uint64
+	cancel    context.CancelFunc
+	stopTimer func()
+}
+
+type supervisor struct {
+	base     context.Context
+	stopBase context.CancelFunc
+	unsub    func()
+	stopped  bool
+
+	state  State
+	reason Reason
+	epoch  uint64
+
+	connEpoch  uint64
+	phase      connPhase
+	dialCancel context.CancelFunc
+	upSince    time.Time
+	phoneDown  bool
+
+	failures   int
+	retryToken uint64
+	retryStop  func()
+
+	owner          ownerCheck
+	ownerToken     uint64
+	ownerStop      func()
+	justPaired     bool
+	refusedPending bool
+
+	budget       bool
+	pairing      *pairingAttempt
+	pairAttempts []time.Time
+	loggingOut   bool
+}
+
+func (e *Engine) after(d time.Duration, fn func()) func() {
+	stop := make(chan struct{})
+	fired := e.clock.After(d)
+	safego.Go("engine.timer", func() {
+		select {
+		case <-fired:
+			e.post(fn)
+		case <-stop:
+		}
+	})
+	closed := false
+	return func() {
+		if !closed {
+			closed = true
+			close(stop)
+		}
+	}
+}
+
+func (e *Engine) begin(base context.Context, stopBase context.CancelFunc, unsub func(), recentStarts int) {
+	s := &e.sv
+	s.base, s.stopBase, s.unsub = base, stopBase, unsub
+	paired := e.client.Paired()
+	if paired {
+		if numbers := e.client.Numbers(); len(numbers) > 0 && !slices.Contains(numbers, e.owner) {
+			e.rejectOwner(RejectOwnerMismatch)
+			return
+		}
+	}
+	switch {
+	case recentStarts > MaxRecentStarts:
+		s.budget = true
+		e.setState(StateDisconnected, ReasonRestartBudget)
+	case !paired:
+		e.setState(StateUnpaired, ReasonNone)
+	default:
+		e.dial()
+	}
+}
+
+func (e *Engine) shutdown() {
+	s := &e.sv
+	if s.stopped {
+		return
+	}
+	s.stopped = true
+	e.cancelRetry()
+	e.cancelOwnerTimer()
+	if s.pairing != nil {
+		s.pairing.stopTimer()
+		s.pairing.cancel()
+		s.pairing = nil
+	}
+	e.teardown()
+	if s.unsub != nil {
+		s.unsub()
+	}
+	if s.stopBase != nil {
+		s.stopBase()
+	}
+	e.setDeliver(false)
+	e.setState(StateDisconnected, ReasonShutdown)
+}
+
+func (e *Engine) setDeliver(on bool) { e.deliver.Store(on) }
+
+func (e *Engine) setState(state State, reason Reason) {
+	s := &e.sv
+	changed := s.state != state || s.reason != reason
+	s.state, s.reason = state, reason
+	st := e.publish0()
+	if !changed {
+		return
+	}
+	e.log.Info("engine state changed", slog.String("event", "engine_state"), slog.String("state", string(state)), slog.String("reason", string(reason)))
+	e.note(func(n Notifier) { n.StateChanged(st) })
+}
+
+func (e *Engine) publish() { e.publish0() }
+
+func (e *Engine) publish0() Status {
+	s := &e.sv
+	st := Status{State: s.state, Reason: s.reason, Paired: e.clientPaired()}
+	e.snap.Store(&st)
+	e.paired.Set(gauge(st.Paired))
+	e.connected.Set(gauge(st.State == StateConnected))
+	return st
+}
+
+func (e *Engine) clientPaired() bool {
+	paired := false
+	_ = safego.Call("engine.client", func() error {
+		paired = e.client.Paired()
+		return nil
+	})
+	return paired
+}
+
+func (e *Engine) clientNumbers() []string {
+	var numbers []string
+	_ = safego.Call("engine.client", func() error {
+		numbers = e.client.Numbers()
+		return nil
+	})
+	return numbers
+}
+
+func gauge(b bool) float64 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func (e *Engine) backoff(failures int) time.Duration {
+	d := ReconnectBase
+	for i := 1; i < failures && d < ReconnectCap; i++ {
+		d *= 2
+	}
+	d = min(d, ReconnectCap)
+	half := d / 2
+	return half + min(max(e.jitter(d-half), 0), d-half)
+}
+
+func (e *Engine) teardown() {
+	s := &e.sv
+	if s.phase == connNone {
+		return
+	}
+	if s.dialCancel != nil {
+		s.dialCancel()
+		s.dialCancel = nil
+	}
+	s.phase, s.connEpoch, s.phoneDown = connNone, 0, false
+	_ = safego.Call("engine.client", func() error {
+		e.client.Disconnect()
+		return nil
+	})
+}
+
+func (e *Engine) cancelRetry() {
+	s := &e.sv
+	s.retryToken++
+	if s.retryStop != nil {
+		s.retryStop()
+		s.retryStop = nil
+	}
+}
+
+func (e *Engine) cancelOwnerTimer() {
+	s := &e.sv
+	s.ownerToken++
+	if s.ownerStop != nil {
+		s.ownerStop()
+		s.ownerStop = nil
+	}
+}
+
+func (e *Engine) armOwnerTimer() {
+	s := &e.sv
+	e.cancelOwnerTimer()
+	token := s.ownerToken
+	s.ownerStop = e.after(OwnerCheckWindow, func() {
+		if s.ownerToken == token && s.owner == ownerPending && !s.stopped {
+			e.rejectOwner(RejectOwnerUnknown)
+		}
+	})
+}
+
+func (e *Engine) dial() {
+	s := &e.sv
+	if s.stopped {
+		return
+	}
+	e.cancelRetry()
+	e.teardown()
+	if !e.clientPaired() {
+		e.setDeliver(false)
+		e.setState(StateUnpaired, ReasonNone)
+		return
+	}
+	numbers := e.clientNumbers()
+	switch {
+	case len(numbers) > 0 && !slices.Contains(numbers, e.owner):
+		e.rejectOwner(RejectOwnerMismatch)
+		return
+	case len(numbers) > 0 && s.owner != ownerVerified:
+		e.verifyOwner()
+	case len(numbers) == 0 && s.owner == ownerNone:
+		s.owner = ownerPending
+		e.setDeliver(false)
+	}
+	s.epoch++
+	epoch := s.epoch
+	ctx, cancel := context.WithCancel(s.base)
+	s.connEpoch, s.phase, s.dialCancel = epoch, connDialing, cancel
+	e.setState(StateConnecting, ReasonNone)
+	safego.Go("engine.dial", func() {
+		err := safego.Call("engine.connect", func() error { return e.client.Connect(ctx, epoch) })
+		e.post(func() { e.dialed(epoch, err) })
+	})
+}
+
+func (e *Engine) verifyOwner() {
+	s := &e.sv
+	was := s.owner
+	s.owner = ownerVerified
+	e.cancelOwnerTimer()
+	e.setDeliver(true)
+	if s.justPaired {
+		s.justPaired = false
+		e.note(func(n Notifier) { n.PairingSucceeded() })
+	}
+	if was == ownerPending && s.refusedPending {
+		s.refusedPending = false
+		if s.phase != connNone {
+			e.dial()
+		}
+	}
+}
+
+func (e *Engine) dialed(epoch uint64, err error) {
+	s := &e.sv
+	if s.stopped || s.connEpoch != epoch || s.phase != connDialing {
+		return
+	}
+	if err == nil {
+		e.up()
+		return
+	}
+	s.dialCancel()
+	s.dialCancel = nil
+	s.phase, s.connEpoch = connNone, 0
+	e.log.Warn("connecting to Google Messages failed", slog.String("event", "connect_failed"), slog.Int("failures", s.failures+1), slog.String("error_type", fmt.Sprintf("%T", err)))
+	switch {
+	case errors.Is(err, ErrLoggedOut):
+		e.loggedOut()
+	case errors.Is(err, ErrConnectRejected):
+		e.permanent(ReasonConnectFailure)
+	case errors.Is(err, ErrClientOutdated):
+		e.permanent(ReasonOutdated)
+	default:
+		s.failures++
+		e.scheduleRetry()
+	}
+}
+
+func (e *Engine) up() {
+	s := &e.sv
+	s.phase, s.upSince = connUp, e.clock.Now()
+	if s.owner == ownerPending && !s.justPaired && s.ownerStop == nil {
+		e.armOwnerTimer()
+	}
+	e.settle()
+}
+
+func (e *Engine) settle() {
+	s := &e.sv
+	switch {
+	case s.phase != connUp || s.owner != ownerVerified:
+		e.setState(StateConnecting, ReasonNone)
+	case s.phoneDown:
+		e.setState(StateDisconnected, ReasonPhoneUnreachable)
+	default:
+		e.setState(StateConnected, ReasonNone)
+	}
+}
+
+func (e *Engine) scheduleRetry() {
+	s := &e.sv
+	e.cancelRetry()
+	delay := e.backoff(s.failures)
+	token := s.retryToken
+	e.setState(StateConnecting, ReasonNone)
+	s.retryStop = e.after(delay, func() {
+		if s.retryToken == token && !s.stopped && s.phase == connNone && s.state == StateConnecting {
+			s.retryStop = nil
+			e.dial()
+		}
+	})
+}
+
+func (e *Engine) dropped() {
+	s := &e.sv
+	if s.phase == connUp && e.clock.Now().Sub(s.upSince) >= StableAfter {
+		s.failures = 0
+	}
+	s.failures++
+	e.teardown()
+	e.scheduleRetry()
+}
+
+func (e *Engine) permanent(reason Reason) {
+	e.cancelRetry()
+	e.teardown()
+	e.setState(StateDisconnected, reason)
+}
+
+func (e *Engine) loggedOut() {
+	s := &e.sv
+	e.cancelRetry()
+	e.cancelOwnerTimer()
+	e.teardown()
+	s.owner, s.failures, s.justPaired, s.refusedPending = ownerNone, 0, false, false
+	e.setDeliver(false)
+	_ = safego.Call("engine.client", func() error {
+		e.client.Wipe()
+		return nil
+	})
+	e.setState(StateDisconnected, ReasonLoggedOut)
+}
+
+func (e *Engine) rejectOwner(reason RejectReason) {
+	s := &e.sv
+	e.cancelRetry()
+	e.cancelOwnerTimer()
+	e.teardown()
+	s.owner, s.justPaired, s.refusedPending, s.failures = ownerFailed, false, false, 0
+	e.setDeliver(false)
+	e.log.Warn("pairing rejected", slog.String("event", "pair_rejected"), slog.String("reason", string(reason)))
+	e.note(func(n Notifier) { n.PairingRejected(reason) })
+	e.setState(StateDisconnected, ReasonOwnerMismatch)
+	e.startLogout()
+}
+
+func (e *Engine) startLogout() {
+	s := &e.sv
+	if s.loggingOut || s.stopped {
+		return
+	}
+	s.loggingOut = true
+	ctx := s.base
+	safego.Go("engine.logout", func() {
+		for attempt := 1; ; attempt++ {
+			err := safego.Call("engine.logout", func() error {
+				call, cancel := context.WithTimeout(ctx, LogoutTimeout)
+				defer cancel()
+				return e.client.Logout(call)
+			})
+			if err == nil {
+				e.post(e.loggedOutForOwner)
+				return
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			e.log.Warn("logout failed", slog.String("event", "logout_failed"), slog.Int("attempt", attempt), slog.String("error_type", fmt.Sprintf("%T", err)))
+			e.note(func(n Notifier) { n.LogoutFailed(attempt) })
+			if sleep(ctx, e.clock, e.backoff(attempt)) != nil {
+				return
+			}
+		}
+	})
+}
+
+func (e *Engine) loggedOutForOwner() {
+	s := &e.sv
+	s.loggingOut = false
+	if s.stopped {
+		return
+	}
+	s.owner = ownerNone
+	e.setState(StateUnpaired, ReasonNone)
+}
+
+func (e *Engine) handle(ev Event) {
+	s := &e.sv
+	if s.stopped {
+		return
+	}
+	switch ev := ev.(type) {
+	case Connected:
+		if ev.Epoch == s.connEpoch && s.phase == connDialing {
+			e.up()
+		}
+	case Disconnected:
+		if ev.Epoch == s.connEpoch && s.phase != connNone {
+			e.dropped()
+		}
+	case PhoneUnreachable:
+		if ev.Epoch == s.connEpoch && s.phase != connNone {
+			s.phoneDown = true
+			e.settle()
+		}
+	case PhoneReachable:
+		if ev.Epoch == s.connEpoch && s.phase != connNone {
+			s.phoneDown = false
+			e.settle()
+		}
+	case LoggedOut:
+		if ev.Epoch == s.connEpoch && s.phase != connNone {
+			e.loggedOut()
+		}
+	case Replaced:
+		e.permanentFor(ev.Epoch, ReasonReplaced)
+	case Outdated:
+		e.permanentFor(ev.Epoch, ReasonOutdated)
+	case ConnectFailure:
+		e.permanentFor(ev.Epoch, ReasonConnectFailure)
+	case SelfNumbers:
+		if ev.Epoch == s.connEpoch && s.phase != connNone {
+			e.learned(ev.Numbers)
+		}
+	case Paired:
+		e.paired0(ev)
+	case PairingQR:
+		if s.pairing != nil && s.pairing.epoch == ev.Epoch && ev.Payload != "" {
+			payload := ev.Payload
+			e.note(func(n Notifier) { n.PairingQR(payload) })
+		}
+	case PairingEmoji:
+		if s.pairing != nil && s.pairing.epoch == ev.Epoch && ev.Emoji != "" {
+			emoji := ev.Emoji
+			e.note(func(n Notifier) { n.PairingEmoji(emoji) })
+		}
+	case PairingFailed:
+		reason := ev.Reason
+		if reason == "" {
+			reason = RejectFailed
+		}
+		e.endPairing(ev.Epoch, reason)
+	}
+}
+
+func (e *Engine) permanentFor(epoch uint64, reason Reason) {
+	s := &e.sv
+	if epoch == s.connEpoch && s.phase != connNone {
+		e.permanent(reason)
+	}
+}
+
+func (e *Engine) learned(numbers []string) {
+	s := &e.sv
+	if len(numbers) == 0 {
+		return
+	}
+	if !slices.Contains(numbers, e.owner) {
+		if s.owner == ownerPending || s.owner == ownerVerified {
+			e.rejectOwner(RejectOwnerMismatch)
+		}
+		return
+	}
+	if s.owner == ownerPending {
+		e.verifyOwner()
+		e.settle()
+	}
+}
+
+func (e *Engine) refusedWhilePending() {
+	s := &e.sv
+	if s.owner == ownerPending {
+		s.refusedPending = true
+	}
+}
+
+func (e *Engine) sinkRefused() {
+	s := &e.sv
+	if s.stopped || s.phase != connUp {
+		return
+	}
+	e.log.Warn("delivery refused, reconnecting for redelivery", slog.String("event", "delivery_refused"))
+	e.dropped()
+}
+
+func (e *Engine) pairable() error {
+	s := &e.sv
+	switch {
+	case s.stopped:
+		return ErrStopped
+	case e.clientPaired():
+		return ErrAlreadyPaired
+	case s.loggingOut:
+		return ErrPairingNotAllowed
+	case s.state == StateUnpaired, s.state == StateDisconnected && s.reason == ReasonLoggedOut:
+	default:
+		return ErrPairingNotAllowed
+	}
+	if s.pairing != nil {
+		return ErrPairingInProgress
+	}
+	now := e.clock.Now()
+	recent := s.pairAttempts[:0]
+	for _, t := range s.pairAttempts {
+		if now.Sub(t) < PairWindow {
+			recent = append(recent, t)
+		}
+	}
+	s.pairAttempts = recent
+	if len(s.pairAttempts) >= PairAttempts {
+		return ErrPairRateLimited
+	}
+	s.pairAttempts = append(s.pairAttempts, now)
+	return nil
+}
+
+func (e *Engine) beginPairing() (context.Context, uint64, error) {
+	s := &e.sv
+	if err := e.pairable(); err != nil {
+		return nil, 0, err
+	}
+	s.epoch++
+	epoch := s.epoch
+	ctx, cancel := context.WithCancel(s.base)
+	p := &pairingAttempt{epoch: epoch, cancel: cancel}
+	p.stopTimer = e.after(PairTimeout, func() { e.endPairing(epoch, RejectTimeout) })
+	s.pairing = p
+	e.log.Info("pairing started", slog.String("event", "pairing_started"))
+	return ctx, epoch, nil
+}
+
+func (e *Engine) endPairing(epoch uint64, reason RejectReason) {
+	s := &e.sv
+	p := s.pairing
+	if p == nil || p.epoch != epoch {
+		return
+	}
+	p.stopTimer()
+	p.cancel()
+	s.pairing = nil
+	if s.stopped {
+		return
+	}
+	e.log.Warn("pairing ended without success", slog.String("event", "pair_rejected"), slog.String("reason", string(reason)))
+	e.note(func(n Notifier) { n.PairingRejected(reason) })
+}
+
+func (e *Engine) paired0(ev Paired) {
+	s := &e.sv
+	p := s.pairing
+	if p == nil || p.epoch != ev.Epoch {
+		if !s.stopped && !s.loggingOut && s.owner == ownerNone && e.clientPaired() && (s.state == StateUnpaired || s.reason == ReasonLoggedOut) {
+			e.note(func(n Notifier) { n.PairingRejected(RejectSuperseded) })
+			e.setState(StateDisconnected, ReasonOwnerMismatch)
+			s.owner = ownerFailed
+			e.startLogout()
+		}
+		return
+	}
+	p.stopTimer()
+	p.cancel()
+	s.pairing = nil
+	s.failures, s.budget = 0, false
+	numbers := ev.Numbers
+	if len(numbers) == 0 {
+		numbers = e.clientNumbers()
+	}
+	switch {
+	case len(numbers) > 0 && !slices.Contains(numbers, e.owner):
+		e.rejectOwner(RejectOwnerMismatch)
+		return
+	case len(numbers) > 0:
+		s.justPaired = true
+		e.verifyOwner()
+	default:
+		s.justPaired = true
+		s.owner = ownerPending
+		e.setDeliver(false)
+		e.armOwnerTimer()
+	}
+	e.dial()
+}
+
+func (e *Engine) reconnect() error {
+	s := &e.sv
+	switch {
+	case s.stopped:
+		return ErrStopped
+	case s.loggingOut || s.owner == ownerFailed:
+		return ErrOwnerMismatch
+	}
+	paired := e.clientPaired()
+	if s.budget && !paired {
+		s.budget = false
+		e.setState(StateUnpaired, ReasonNone)
+		return nil
+	}
+	switch {
+	case !paired:
+		return ErrNotPaired
+	case s.state == StateConnected:
+		return ErrAlreadyConnected
+	}
+	s.budget, s.failures = false, 0
+	e.dial()
+	return nil
+}
