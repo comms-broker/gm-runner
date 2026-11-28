@@ -2,15 +2,10 @@ package engine
 
 import (
 	"context"
-	"crypto/rand"
 	"io"
 	"sync"
 	"time"
 )
-
-func fillRandom(b []byte) {
-	_, _ = rand.Read(b)
-}
 
 type guardedReader struct {
 	body     io.ReadCloser

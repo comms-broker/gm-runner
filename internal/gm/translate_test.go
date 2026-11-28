@@ -189,7 +189,7 @@ func TestConvertMessage(t *testing.T) {
 	}}})
 	mms.Type = 2
 	outgoingEcho := base("11", "1", gmproto.MessageStatusType_OUTGOING_COMPLETE, text("on my way"))
-	outgoingEcho.TmpID = "0f9e4a5e-0000-4000-8000-000000000001"
+	outgoingEcho.TmpID = engine.WireID("snd_8f3a2c9d4e5b6a70")
 	outgoingEcho.Type = 4
 	reply := base("11", "5", gmproto.MessageStatusType_INCOMING_COMPLETE, text("ok"))
 	reply.ReplyMessage = &gmproto.ReplyMessage{MessageID: "m0"}
@@ -243,7 +243,7 @@ func TestConvertMessage(t *testing.T) {
 		}},
 		{name: "outgoing message echoed from the phone", msg: outgoingEcho, conv: directRCS(), want: func(t *testing.T, ev engine.Event, _ string) {
 			m := ev.(engine.Message)
-			if !m.FromMe || m.SendID != "0f9e4a5e-0000-4000-8000-000000000001" || m.Sender != pid(t, selfNumber) || m.Protocol != engine.ProtocolRCS {
+			if !m.FromMe || m.SendID != "tmp_107566446008" || m.Sender != pid(t, selfNumber) || m.Protocol != engine.ProtocolRCS {
 				t.Fatalf("echo = %+v", m)
 			}
 		}},

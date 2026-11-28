@@ -61,10 +61,15 @@ func TestEndToEndPairByQR(t *testing.T) {
 	if err != nil || qr == "" {
 		t.Fatalf("PairQR = %q, %v", qr, err)
 	}
-	r.notes.WaitFor(t, enginetest.Note{Kind: "paired"})
+	r.notes.WaitFor(t, enginetest.Note{Kind: "paired", Identity: owner})
 	r.wait(engine.StateConnected, "", true)
-	if r.notes.Count("qr") != 2 {
-		t.Fatalf("QR refreshes = %d, want 2", r.notes.Count("qr"))
+	if r.notes.Count("qr") != 3 {
+		t.Fatalf("QR payloads = %d, want the first and 2 refreshes", r.notes.Count("qr"))
+	}
+	for _, n := range r.notes.Find("qr") {
+		if n.ExpiresAt.IsZero() {
+			t.Fatalf("a QR payload was issued without an expiry: %+v", n)
+		}
 	}
 	events := r.waitData(15)
 	if _, ok := events[0].(engine.Conversation); !ok {
@@ -94,8 +99,11 @@ func TestEndToEndPairByEmoji(t *testing.T) {
 	if err != nil || emoji == "" {
 		t.Fatalf("PairGoogle = %q, %v", emoji, err)
 	}
-	r.notes.WaitFor(t, enginetest.Note{Kind: "emoji", Payload: emoji})
-	r.notes.WaitFor(t, enginetest.Note{Kind: "paired"})
+	enginetest.Eventually(t, func() bool { return r.notes.Count("emoji") == 1 }, "the emoji notification")
+	if n := r.notes.Find("emoji")[0]; n.Payload != emoji || !n.ExpiresAt.Equal(r.clock.Now().Add(engine.PairTimeout)) {
+		t.Fatalf("emoji notification = %+v", n)
+	}
+	r.notes.WaitFor(t, enginetest.Note{Kind: "paired", Identity: owner})
 	r.wait(engine.StateConnected, "", true)
 	r.waitData(15)
 }
@@ -142,7 +150,7 @@ func TestEndToEndNumbersUnknown(t *testing.T) {
 		t.Fatal("data was handed on before the owner was known")
 	}
 	r.clock.Advance(engine.OwnerCheckWindow)
-	r.notes.WaitFor(t, enginetest.Note{Kind: "rejected", Reason: engine.RejectOwnerUnknown})
+	r.notes.WaitFor(t, enginetest.Note{Kind: "rejected", Reason: engine.RejectOwnerMismatch})
 	r.wait(engine.StateUnpaired, "", false)
 }
 
@@ -200,7 +208,7 @@ func TestEndToEndStops(t *testing.T) {
 				if _, err := r.e.PairQR(context.Background()); err != nil {
 					t.Fatalf("PairQR after logout = %v", err)
 				}
-				r.notes.WaitFor(t, enginetest.Note{Kind: "paired"})
+				r.notes.WaitFor(t, enginetest.Note{Kind: "paired", Identity: owner})
 				r.wait(engine.StateConnected, "", true)
 				return
 			}
@@ -238,7 +246,7 @@ func TestEndToEndSendOutcomes(t *testing.T) {
 		t.Run(tt.send, func(t *testing.T) {
 			r := newRig(t, mustScript(t, `{"paired": true, "send": `+tt.send+`, "steps": [`+conv1+`]}`))
 			r.wait(engine.StateConnected, "", true)
-			id := engine.NewSendID()
+			id := engine.WireID("snd_0123456789abcdef")
 			sent, err := r.e.Send(context.Background(), engine.SendRequest{ID: id, Chat: chat, Text: "hello"})
 			if tt.want != nil {
 				if !errors.Is(err, tt.want) {
@@ -251,5 +259,66 @@ func TestEndToEndSendOutcomes(t *testing.T) {
 			}
 			r.sink.waitFor(t, func(ev engine.Event) bool { m, ok := ev.(engine.Message); return ok && m.SendID == id && m.FromMe })
 		})
+	}
+}
+
+func TestEndToEndPairingTimesOut(t *testing.T) {
+	s := fake.DefaultScript()
+	s.Pair = &fake.PairScript{Outcome: fake.PairTimeout}
+	r := newRig(t, s)
+	if _, err := r.e.PairQR(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	r.notes.WaitFor(t, enginetest.Note{Kind: "rejected", Reason: engine.RejectTimeout})
+	r.wait(engine.StateUnpaired, "", false)
+	if _, err := r.e.PairQR(context.Background()); err != nil {
+		t.Fatalf("PairQR after a timeout = %v", err)
+	}
+}
+
+func TestEndToEndSessionSurvivesARestart(t *testing.T) {
+	r := newRig(t, fake.DefaultScript())
+	if _, err := r.e.PairQR(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	r.wait(engine.StateConnected, "", true)
+	r.waitData(1)
+	sess, err := r.client.Session()
+	if err != nil || sess == nil {
+		t.Fatalf("Session = %q, %v", sess, err)
+	}
+	r.e.Stop()
+	r.client.Disconnect()
+	client, err := fake.New(fast(fake.DefaultScript()), fake.Options{Owner: owner, Session: sess})
+	if err != nil {
+		t.Fatal(err)
+	}
+	notes := &enginetest.Recorder{}
+	sink := &collector{}
+	e, err := engine.New(engine.Options{Client: client, Owner: owner, Notifier: notes, Sink: sink.handle, Clock: enginetest.NewClock()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		e.Stop()
+		client.Disconnect()
+	})
+	if err := e.Start(context.Background(), 0); err != nil {
+		t.Fatal(err)
+	}
+	enginetest.WaitStatus(t, e, engine.Status{State: engine.StateConnected, Paired: true})
+	if st := e.Status(); st.Identity != owner {
+		t.Fatalf("status after the restart = %+v", st)
+	}
+	sink.waitData(t, 15)
+}
+
+func TestEndToEndEchoOfASendCarriesTheWireID(t *testing.T) {
+	src := `{"paired": true, "steps": [` + conv1 + `, {"message": {"chat": "1", "id": "echo-1", "from_me": true, "send_id": "snd_8f3a2c9d4e5b6a70", "text": "sent before the restart"}}]}`
+	r := newRig(t, mustScript(t, src))
+	events := r.waitData(2)
+	m, ok := events[1].(engine.Message)
+	if !ok || m.SendID != "tmp_107566446008" || !m.FromMe || m.ID != "echo-1" {
+		t.Fatalf("echo = %+v", events[1])
 	}
 }

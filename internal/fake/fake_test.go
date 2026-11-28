@@ -29,9 +29,12 @@ func mustScript(t *testing.T, src string) *fake.Script {
 func fast(s *fake.Script) *fake.Script {
 	one := 1
 	s.IntervalMS = &one
-	if s.PairDelayMS == nil {
+	if s.Pair == nil {
+		s.Pair = &fake.PairScript{Outcome: fake.PairSuccess}
+	}
+	if s.Pair.DelayMS == nil {
 		five := 5
-		s.PairDelayMS = &five
+		s.Pair.DelayMS = &five
 	}
 	return s
 }
@@ -129,9 +132,21 @@ func TestSessionRoundTrip(t *testing.T) {
 	if err != nil || len(sess) == 0 {
 		t.Fatalf("Session = %q, %v", sess, err)
 	}
-	restored, _ := newFake(t, mustScript(t, `{"steps": []}`), fake.Options{Session: sess})
+	restored, col := newFake(t, fast(mustScript(t, `{"account": "+15550100099", "steps": []}`)), fake.Options{Session: sess})
 	if !restored.Paired() || restored.Numbers()[0] != owner {
 		t.Fatal("restoring the session lost state")
+	}
+	if err := restored.Connect(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	col.waitFor(t, func(ev engine.Event) bool {
+		s, ok := ev.(engine.SelfNumbers)
+		return ok && len(s.Numbers) == 1 && s.Numbers[0] == owner
+	})
+	for _, bad := range []string{`{"v":1,"fake":true}`, `{"v":1,"fake":true,"account":"5550100010"}`} {
+		if _, err := fake.New(nil, fake.Options{Owner: owner, Session: []byte(bad)}); !errors.Is(err, fake.ErrBadSession) {
+			t.Fatalf("New with session %s = %v", bad, err)
+		}
 	}
 	c.Wipe()
 	if sess, err := c.Session(); sess != nil || err != nil || c.Paired() {
@@ -292,17 +307,24 @@ func TestControlSteps(t *testing.T) {
 }
 
 func TestPairQR(t *testing.T) {
-	s := fast(mustScript(t, `{"qr_refreshes": 3, "pair_delay_ms": 8, "steps": []}`))
+	s := fast(mustScript(t, `{"qr_refreshes": 3, "pair": {"outcome": "success", "delay_ms": 8}, "steps": []}`))
 	c, col := newFake(t, s, fake.Options{})
-	qr, err := c.PairQR(context.Background(), 9)
-	if err != nil || qr == "" {
-		t.Fatalf("PairQR = %q, %v", qr, err)
+	other, _ := newFake(t, s, fake.Options{})
+	qr, expires, err := c.PairQR(context.Background(), 9)
+	if err != nil || qr == "" || !expires.After(time.Now()) {
+		t.Fatalf("PairQR = %q, %v, %v", qr, expires, err)
+	}
+	if again, _, _ := other.PairQR(context.Background(), 9); again == qr {
+		t.Fatal("two runs issued the same QR payload")
 	}
 	col.waitFor(t, func(ev engine.Event) bool { p, ok := ev.(engine.Paired); return ok && p.Epoch == 9 })
 	var refreshes []string
 	for _, ev := range col.all() {
 		if q, ok := ev.(engine.PairingQR); ok && q.Epoch == 9 {
 			refreshes = append(refreshes, q.Payload)
+			if q.ExpiresAt.IsZero() {
+				t.Fatal("a refreshed QR payload has no expiry")
+			}
 		}
 	}
 	if len(refreshes) != 3 || refreshes[0] == qr || refreshes[0] == refreshes[1] {
@@ -311,16 +333,16 @@ func TestPairQR(t *testing.T) {
 	if !c.Paired() || len(c.Numbers()) != 0 {
 		t.Fatal("pairing did not store a session with unknown numbers")
 	}
-	if _, err := c.PairQR(context.Background(), 10); !errors.Is(err, engine.ErrAlreadyPaired) {
+	if _, _, err := c.PairQR(context.Background(), 10); !errors.Is(err, engine.ErrAlreadyPaired) {
 		t.Fatalf("PairQR while paired = %v", err)
 	}
 }
 
 func TestPairingCancelledNeverCommits(t *testing.T) {
-	s := fast(mustScript(t, `{"pair_delay_ms": 30, "steps": []}`))
+	s := fast(mustScript(t, `{"pair": {"outcome": "success", "delay_ms": 30}, "steps": []}`))
 	c, col := newFake(t, s, fake.Options{})
 	ctx, cancel := context.WithCancel(context.Background())
-	if _, err := c.PairQR(ctx, 1); err != nil {
+	if _, _, err := c.PairQR(ctx, 1); err != nil {
 		t.Fatal(err)
 	}
 	cancel()
@@ -328,7 +350,7 @@ func TestPairingCancelledNeverCommits(t *testing.T) {
 	if c.Paired() || len(col.all()) != 0 {
 		t.Fatal("a cancelled pairing committed")
 	}
-	if _, err := c.PairQR(ctx, 2); !errors.Is(err, context.Canceled) {
+	if _, _, err := c.PairQR(ctx, 2); !errors.Is(err, context.Canceled) {
 		t.Fatalf("PairQR with a cancelled context = %v", err)
 	}
 }
@@ -346,6 +368,32 @@ func TestPairGoogle(t *testing.T) {
 	col.waitFor(t, func(ev engine.Event) bool { return ev == engine.SessionChanged{} })
 	if err := c.Logout(context.Background()); err != nil || c.Paired() {
 		t.Fatalf("Logout = %v, paired %v", err, c.Paired())
+	}
+	seen := map[string]bool{}
+	for i := range 20 {
+		f, _ := newFake(t, fast(mustScript(t, `{"steps": []}`)), fake.Options{})
+		e, err := f.PairGoogle(context.Background(), uint64(i+1), map[string]string{"SID": "x"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen[e] = true
+	}
+	if len(seen) < 2 {
+		t.Fatalf("twenty runs issued the same emoji: %v", seen)
+	}
+}
+
+func TestPairTimeoutOutcome(t *testing.T) {
+	c, col := newFake(t, fast(mustScript(t, `{"pair": {"outcome": "timeout", "delay_ms": 5}, "steps": []}`)), fake.Options{})
+	if _, _, err := c.PairQR(context.Background(), 4); err != nil {
+		t.Fatal(err)
+	}
+	col.waitFor(t, func(ev engine.Event) bool {
+		f, ok := ev.(engine.PairingFailed)
+		return ok && f.Epoch == 4 && f.Reason == engine.RejectTimeout
+	})
+	if c.Paired() {
+		t.Fatal("a timed out pairing stored a session")
 	}
 }
 

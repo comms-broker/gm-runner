@@ -97,7 +97,7 @@ func TestStartContextCancellationStops(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	cancel()
-	h.wait(engine.StateDisconnected, engine.ReasonShutdown, false)
+	h.wait(engine.StateDisconnected, engine.ReasonNone, false)
 }
 
 func TestRestartBudget(t *testing.T) {
@@ -157,10 +157,15 @@ func pairQR(t *testing.T, h *harness) uint64 {
 func TestPairQRWithOwnerCheckAfterConnect(t *testing.T) {
 	h := newHarness(t, newMock(false))
 	h.start(0)
+	deadline := h.clock.Now().Add(engine.PairTimeout)
+	h.c.qrExpiry = h.clock.Now().Add(30 * time.Second)
 	epoch := pairQR(t, h)
-	h.c.emit(engine.PairingQR{Epoch: epoch, Payload: "payload-2"})
+	h.notes.WaitFor(t, enginetest.Note{Kind: "qr", Payload: "payload-1", ExpiresAt: h.c.qrExpiry})
+	h.c.emit(engine.PairingQR{Epoch: epoch, Payload: "payload-2", ExpiresAt: h.clock.Now().Add(60 * time.Second)})
+	h.c.emit(engine.PairingQR{Epoch: epoch, Payload: "payload-3", ExpiresAt: h.clock.Now().Add(time.Hour)})
 	h.c.emit(engine.PairingQR{Epoch: epoch + 100, Payload: "stale"})
-	h.notes.WaitFor(t, enginetest.Note{Kind: "qr", Payload: "payload-2"})
+	h.notes.WaitFor(t, enginetest.Note{Kind: "qr", Payload: "payload-2", ExpiresAt: h.clock.Now().Add(60 * time.Second)})
+	h.notes.WaitFor(t, enginetest.Note{Kind: "qr", Payload: "payload-3", ExpiresAt: deadline})
 	h.c.setPaired(true)
 	h.c.emit(engine.Paired{Epoch: epoch})
 	call := h.c.nextConnect(t)
@@ -172,8 +177,11 @@ func TestPairQRWithOwnerCheckAfterConnect(t *testing.T) {
 	}
 	h.c.emit(engine.SelfNumbers{Epoch: call.epoch, Numbers: []string{other, owner}})
 	h.wait(engine.StateConnected, "", true)
-	h.notes.WaitFor(t, enginetest.Note{Kind: "paired"})
-	if h.notes.Has(enginetest.Note{Kind: "qr", Payload: "stale"}) {
+	h.notes.WaitFor(t, enginetest.Note{Kind: "paired", Identity: owner})
+	if st := h.e.Status(); st.Identity != owner || !st.Since.Equal(h.clock.Now()) {
+		t.Fatalf("status after pairing = %+v", st)
+	}
+	if h.notes.Count("qr") != 3 {
 		t.Fatal("a stale QR payload was forwarded")
 	}
 	if h.c.lastPair(t).ctx.Err() == nil {
@@ -187,7 +195,7 @@ func TestPairedWithKnownNumbers(t *testing.T) {
 	epoch := pairQR(t, h)
 	h.c.setPaired(true, owner)
 	h.c.emit(engine.Paired{Epoch: epoch, Numbers: []string{owner}})
-	h.notes.WaitFor(t, enginetest.Note{Kind: "paired"})
+	h.notes.WaitFor(t, enginetest.Note{Kind: "paired", Identity: owner})
 	h.connected()
 }
 
@@ -212,29 +220,26 @@ func TestPairingInProgress(t *testing.T) {
 	}
 }
 
-func TestPairingRateLimit(t *testing.T) {
+func TestPairingCanBeRetriedAtOnce(t *testing.T) {
 	h := newHarness(t, newMock(false))
 	h.start(0)
 	h.c.pairErr = errors.New("phone relay refused")
-	for i := range engine.PairAttempts {
+	for i := range 10 {
 		if _, err := h.e.PairQR(context.Background()); !errors.Is(err, engine.ErrPairFailed) {
 			t.Fatalf("attempt %d = %v, want ErrPairFailed", i+1, err)
 		}
 		h.flush()
 	}
-	if _, err := h.e.PairQR(context.Background()); !errors.Is(err, engine.ErrPairRateLimited) {
-		t.Fatalf("fourth attempt = %v, want ErrPairRateLimited", err)
-	}
-	h.clock.Advance(engine.PairWindow - time.Second)
-	if _, err := h.e.PairQR(context.Background()); !errors.Is(err, engine.ErrPairRateLimited) {
-		t.Fatalf("attempt inside the window = %v", err)
-	}
-	h.clock.Advance(time.Second)
 	h.c.pairErr = nil
 	if _, err := h.e.PairQR(context.Background()); err != nil {
-		t.Fatalf("attempt after the window = %v", err)
+		t.Fatalf("attempt after ten failures = %v", err)
 	}
-	enginetest.Eventually(t, func() bool { return h.notes.Count("rejected") == engine.PairAttempts }, "%d rejections", engine.PairAttempts)
+	enginetest.Eventually(t, func() bool { return h.notes.Count("rejected") == 10 }, "10 rejections")
+	for _, n := range h.notes.Find("rejected") {
+		if n.Reason != engine.RejectEngineError {
+			t.Fatalf("a failed attempt was rejected as %q", n.Reason)
+		}
+	}
 }
 
 func TestPairingTimeoutAndLateCompletion(t *testing.T) {
@@ -249,7 +254,7 @@ func TestPairingTimeoutAndLateCompletion(t *testing.T) {
 	}
 	h.c.setPaired(true)
 	h.c.emit(engine.Paired{Epoch: epoch})
-	h.notes.WaitFor(t, enginetest.Note{Kind: "rejected", Reason: engine.RejectSuperseded})
+	h.notes.WaitFor(t, enginetest.Note{Kind: "rejected", Reason: engine.RejectTimeout})
 	h.wait(engine.StateUnpaired, "", false)
 	h.c.noConnect(t)
 }
@@ -270,7 +275,7 @@ func TestPairingCallerGivesUp(t *testing.T) {
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("PairQR = %v, want context.Canceled", err)
 	}
-	h.notes.WaitFor(t, enginetest.Note{Kind: "rejected", Reason: engine.RejectAborted})
+	h.notes.WaitFor(t, enginetest.Note{Kind: "rejected", Reason: engine.RejectCancelled})
 	if h.c.lastPair(t).ctx.Err() == nil {
 		t.Fatal("the pairing context outlived the caller")
 	}
@@ -288,11 +293,12 @@ func TestPairingFailedEvent(t *testing.T) {
 	if call.cookies["SID"] != "a" || call.cookies["OSID"] != "b" {
 		t.Fatalf("cookies were not passed through: %v", call.cookies)
 	}
-	h.notes.WaitFor(t, enginetest.Note{Kind: "emoji", Payload: "payload-1"})
+	deadline := h.clock.Now().Add(engine.PairTimeout)
+	h.notes.WaitFor(t, enginetest.Note{Kind: "emoji", Payload: "payload-1", ExpiresAt: deadline})
 	h.c.emit(engine.PairingEmoji{Epoch: call.epoch, Emoji: "again"})
-	h.notes.WaitFor(t, enginetest.Note{Kind: "emoji", Payload: "again"})
-	h.c.emit(engine.PairingFailed{Epoch: call.epoch, Reason: engine.RejectDeclined})
-	h.notes.WaitFor(t, enginetest.Note{Kind: "rejected", Reason: engine.RejectDeclined})
+	h.notes.WaitFor(t, enginetest.Note{Kind: "emoji", Payload: "again", ExpiresAt: deadline})
+	h.c.emit(engine.PairingFailed{Epoch: call.epoch, Reason: engine.RejectCancelled})
+	h.notes.WaitFor(t, enginetest.Note{Kind: "rejected", Reason: engine.RejectCancelled})
 	if _, err := h.e.PairQR(context.Background()); err != nil {
 		t.Fatalf("PairQR after a declined attempt = %v", err)
 	}
@@ -371,7 +377,7 @@ func TestOwnerNumberNeverLearned(t *testing.T) {
 		t.Fatalf("status before the window closed = %+v", st)
 	}
 	h.clock.Advance(time.Millisecond)
-	h.notes.WaitFor(t, enginetest.Note{Kind: "rejected", Reason: engine.RejectOwnerUnknown})
+	h.notes.WaitFor(t, enginetest.Note{Kind: "rejected", Reason: engine.RejectOwnerMismatch})
 	h.wait(engine.StateUnpaired, "", false)
 }
 
@@ -426,7 +432,7 @@ func TestStoredSessionOwnerCheck(t *testing.T) {
 			t.Fatalf("status with an unverified owner = %+v", st)
 		}
 		h.clock.Advance(engine.OwnerCheckWindow)
-		h.notes.WaitFor(t, enginetest.Note{Kind: "rejected", Reason: engine.RejectOwnerUnknown})
+		h.notes.WaitFor(t, enginetest.Note{Kind: "rejected", Reason: engine.RejectOwnerMismatch})
 	})
 	t.Run("numbers changing to another owner", func(t *testing.T) {
 		h := newHarness(t, newMock(true, owner))
@@ -457,7 +463,7 @@ func TestStoredSessionOwnerCheck(t *testing.T) {
 		}
 		h.clock.WaitTimer(t, engine.OwnerCheckWindow)
 		h.clock.Advance(engine.OwnerCheckWindow)
-		h.notes.WaitFor(t, enginetest.Note{Kind: "rejected", Reason: engine.RejectOwnerUnknown})
+		h.notes.WaitFor(t, enginetest.Note{Kind: "rejected", Reason: engine.RejectOwnerMismatch})
 	})
 	t.Run("a partial set without the owner waits for more", func(t *testing.T) {
 		c := newMock(false)
@@ -475,7 +481,7 @@ func TestStoredSessionOwnerCheck(t *testing.T) {
 		}
 		c.setPaired(true, other, owner)
 		c.emit(engine.SelfNumbers{Epoch: call.epoch, Numbers: []string{other, owner}, Complete: true})
-		h.notes.WaitFor(t, enginetest.Note{Kind: "paired"})
+		h.notes.WaitFor(t, enginetest.Note{Kind: "paired", Identity: owner})
 		h.wait(engine.StateConnected, "", true)
 	})
 	t.Run("a partial set without the owner fails closed when the window ends", func(t *testing.T) {
@@ -490,7 +496,7 @@ func TestStoredSessionOwnerCheck(t *testing.T) {
 		c.emit(engine.SelfNumbers{Epoch: call.epoch, Numbers: []string{other}})
 		h.clock.WaitTimer(t, engine.OwnerCheckWindow)
 		h.clock.Advance(engine.OwnerCheckWindow)
-		h.notes.WaitFor(t, enginetest.Note{Kind: "rejected", Reason: engine.RejectOwnerUnknown})
+		h.notes.WaitFor(t, enginetest.Note{Kind: "rejected", Reason: engine.RejectOwnerMismatch})
 		h.wait(engine.StateUnpaired, "", false)
 	})
 }
@@ -639,7 +645,7 @@ func TestLoggedOut(t *testing.T) {
 	h.c.setPaired(true, owner)
 	h.c.emit(engine.Paired{Epoch: epoch})
 	h.connected()
-	h.notes.WaitFor(t, enginetest.Note{Kind: "paired"})
+	h.notes.WaitFor(t, enginetest.Note{Kind: "paired", Identity: owner})
 }
 
 func TestPhoneUnreachableAndBack(t *testing.T) {
@@ -649,7 +655,7 @@ func TestPhoneUnreachableAndBack(t *testing.T) {
 	before, _, _ := h.c.counts()
 	h.c.emit(engine.PhoneUnreachable{Epoch: call.epoch})
 	h.wait(engine.StateDisconnected, engine.ReasonPhoneUnreachable, true)
-	if _, err := h.e.Send(context.Background(), engine.SendRequest{ID: "s1", Chat: chat(t, "1"), Text: "x"}); !errors.Is(err, engine.ErrNotConnected) {
+	if _, err := h.e.Send(context.Background(), engine.SendRequest{ID: engine.WireID("s1"), Chat: chat(t, "1"), Text: "x"}); !errors.Is(err, engine.ErrNotConnected) {
 		t.Fatalf("Send while the phone is unreachable = %v", err)
 	}
 	if !h.c.emit(engine.Message{Chat: chat(t, "1"), ID: "m1"}) {
@@ -688,7 +694,7 @@ func TestStaleEventsDoNotChangeState(t *testing.T) {
 		engine.Outdated{Epoch: old.epoch},
 		engine.ConnectFailure{Epoch: old.epoch},
 		engine.PhoneUnreachable{Epoch: old.epoch},
-		engine.SelfNumbers{Epoch: old.epoch, Numbers: []string{other}},
+		engine.SelfNumbers{Epoch: old.epoch, Numbers: []string{other}, Complete: true},
 		engine.Connected{Epoch: old.epoch},
 		engine.Paired{Epoch: old.epoch},
 		engine.PairingQR{Epoch: old.epoch, Payload: "x"},
@@ -697,7 +703,7 @@ func TestStaleEventsDoNotChangeState(t *testing.T) {
 		h.c.emit(ev)
 	}
 	h.flush()
-	if st := h.e.Status(); st != (engine.Status{State: engine.StateConnected, Paired: true}) {
+	if st := h.e.Status(); !enginetest.SameState(st, engine.Status{State: engine.StateConnected, Paired: true}) {
 		t.Fatalf("stale events changed the status to %+v", st)
 	}
 	if h.notes.Count("rejected") != 0 || h.notes.Count("qr") != 0 {
@@ -759,8 +765,16 @@ func TestStop(t *testing.T) {
 	before, _, _ := h.c.counts()
 	h.e.Stop()
 	h.e.Stop()
-	if st := h.e.Status(); st != (engine.Status{State: engine.StateDisconnected, Reason: engine.ReasonShutdown, Paired: true}) {
+	if st := h.e.Status(); !enginetest.SameState(st, engine.Status{State: engine.StateDisconnected, Paired: true}) {
 		t.Fatalf("status after Stop = %+v", st)
+	}
+	h.notes.WaitFor(t, enginetest.Note{Kind: "state", Status: engine.Status{State: engine.StateDisconnected, Paired: true, Identity: owner}})
+	var b strings.Builder
+	if err := h.reg.WriteText(&b); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(b.String(), "shutdown") || !strings.Contains(b.String(), `commsbroker_runner_engine_state{state="disconnected",reason=""} 1`) {
+		t.Fatalf("the shutdown reason leaked into the metrics:\n%s", b.String())
 	}
 	if after, _, _ := h.c.counts(); after != before+1 {
 		t.Fatalf("Stop did not disconnect: %d -> %d", before, after)
@@ -774,7 +788,7 @@ func TestStop(t *testing.T) {
 	if err := h.e.Start(context.Background(), 0); !errors.Is(err, engine.ErrStopped) {
 		t.Fatalf("Start after Stop = %v", err)
 	}
-	if _, err := h.e.Send(context.Background(), engine.SendRequest{ID: "s", Chat: chat(t, "1"), Text: "x"}); !errors.Is(err, engine.ErrNotConnected) {
+	if _, err := h.e.Send(context.Background(), engine.SendRequest{ID: engine.WireID("s"), Chat: chat(t, "1"), Text: "x"}); !errors.Is(err, engine.ErrNotConnected) {
 		t.Fatalf("Send after Stop = %v", err)
 	}
 }
@@ -782,7 +796,7 @@ func TestStop(t *testing.T) {
 func TestStopWhileUnstarted(t *testing.T) {
 	h := newHarness(t, newMock(false))
 	h.e.Stop()
-	if st := h.e.Status(); st.Reason != engine.ReasonShutdown {
+	if st := h.e.Status(); st.State != engine.StateDisconnected || st.Reason != engine.ReasonNone {
 		t.Fatalf("status = %+v", st)
 	}
 }
@@ -798,7 +812,7 @@ func TestStopDuringOwnerLogout(t *testing.T) {
 	h.notes.WaitFor(t, enginetest.Note{Kind: "logout_failed", Attempt: 1})
 	h.e.Stop()
 	h.clock.Advance(time.Hour)
-	if st := h.e.Status(); st.Reason != engine.ReasonShutdown {
+	if st := h.e.Status(); st.State != engine.StateDisconnected || st.Reason != engine.ReasonNone {
 		t.Fatalf("status = %+v", st)
 	}
 }
@@ -817,7 +831,7 @@ func TestPanicsAreContained(t *testing.T) {
 	h.clock.Advance(2 * time.Second)
 	h.wait(engine.StateConnected, "", true)
 	c.sendFn = func(context.Context, engine.SendRequest) (engine.Sent, error) { panic("send blew up") }
-	if _, err := h.e.Send(context.Background(), engine.SendRequest{ID: "s1", Chat: chat(t, "1"), Text: "x"}); !errors.Is(err, engine.ErrOutcomeUnknown) {
+	if _, err := h.e.Send(context.Background(), engine.SendRequest{ID: engine.WireID("s1"), Chat: chat(t, "1"), Text: "x"}); !errors.Is(err, engine.ErrOutcomeUnknown) {
 		t.Fatalf("Send with a panicking client = %v", err)
 	}
 	h.sink.mu.Lock()
@@ -872,7 +886,7 @@ func TestGauges(t *testing.T) {
 	if err := h.reg.WriteText(&b); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"commsbroker_paired 1\n", "commsbroker_connected 1\n"} {
+	for _, want := range []string{"commsbroker_runner_paired 1\n", "commsbroker_runner_connected 1\n", `commsbroker_runner_engine_state{state="connected",reason=""} 1`, `commsbroker_runner_engine_state{state="connecting",reason=""} 0`} {
 		if !strings.Contains(b.String(), want) {
 			t.Fatalf("metrics lack %q:\n%s", want, b.String())
 		}

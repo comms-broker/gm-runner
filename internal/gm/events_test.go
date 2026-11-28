@@ -118,11 +118,11 @@ func TestOpenError(t *testing.T) {
 
 func TestPairingFailure(t *testing.T) {
 	for err, want := range map[error]engine.RejectReason{
-		libgm.ErrIncorrectEmoji:                                           engine.RejectDeclined,
-		libgm.ErrPairingCancelled:                                         engine.RejectDeclined,
+		libgm.ErrIncorrectEmoji:                                           engine.RejectCancelled,
+		libgm.ErrPairingCancelled:                                         engine.RejectCancelled,
 		fmt.Errorf("%w (code: 1/2)", libgm.ErrPairingTimeout):             engine.RejectTimeout,
-		errors.New("unknown error pairing"):                               engine.RejectFailed,
-		fmt.Errorf("%w (user chose 'not me')", libgm.ErrPairingCancelled): engine.RejectDeclined,
+		errors.New("unknown error pairing"):                               engine.RejectEngineError,
+		fmt.Errorf("%w (user chose 'not me')", libgm.ErrPairingCancelled): engine.RejectCancelled,
 	} {
 		if got := pairingFailure(err); got != want {
 			t.Fatalf("pairingFailure(%v) = %v, want %v", err, got, want)

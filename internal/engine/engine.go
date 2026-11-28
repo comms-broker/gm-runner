@@ -36,19 +36,19 @@ const (
 	ReasonPhoneUnreachable Reason = "phone_unreachable"
 	ReasonOutdated         Reason = "outdated"
 	ReasonRestartBudget    Reason = "restart_budget"
-	ReasonShutdown         Reason = "shutdown"
+	reasonShutdown         Reason = "shutdown"
 )
 
 type Status struct {
-	State  State
-	Reason Reason
-	Paired bool
+	State    State
+	Reason   Reason
+	Paired   bool
+	Identity string
+	Since    time.Time
 }
 
 const (
 	MaxRecentStarts  = 5
-	PairAttempts     = 3
-	PairWindow       = time.Hour
 	PairTimeout      = 5 * time.Minute
 	OwnerCheckWindow = 60 * time.Second
 	ReconnectBase    = 2 * time.Second
@@ -73,15 +73,20 @@ type Options struct {
 }
 
 type Engine struct {
-	client    Client
-	owner     string
-	notify    Notifier
-	sink      func(Event) bool
-	log       *slog.Logger
-	clock     Clock
-	jitter    func(time.Duration) time.Duration
-	paired    *metrics.Gauge
-	connected *metrics.Gauge
+	client       Client
+	owner        string
+	notify       Notifier
+	sink         func(Event) bool
+	log          *slog.Logger
+	clock        Clock
+	jitter       func(time.Duration) time.Duration
+	paired       *metrics.Gauge
+	connected    *metrics.Gauge
+	stateGauge   *metrics.GaugeVec
+	refusedTotal *metrics.CounterVec
+	droppedTotal *metrics.CounterVec
+	stateLabel   [2]string
+	flight       inflight
 
 	inbox     *queue
 	notes     *queue
@@ -89,10 +94,11 @@ type Engine struct {
 	notesDone chan struct{}
 	stopOnce  sync.Once
 
-	snap    atomic.Pointer[Status]
-	started atomic.Bool
-	stopped atomic.Bool
-	sending atomic.Bool
+	snap     atomic.Pointer[Status]
+	started  atomic.Bool
+	stopped  atomic.Bool
+	draining atomic.Bool
+	sending  atomic.Bool
 
 	admit admission
 	sv    supervisor
@@ -126,12 +132,16 @@ func New(o Options) (*Engine, error) {
 	}
 	e := &Engine{
 		client: o.Client, owner: owner, notify: o.Notifier, sink: o.Sink, log: o.Logger, clock: o.Clock, jitter: o.Jitter,
-		paired:    o.Metrics.Gauge("commsbroker_paired", "1 while a Google Messages session is paired, 0 otherwise."),
-		connected: o.Metrics.Gauge("commsbroker_connected", "1 while the engine is connected to Google Messages, 0 otherwise."),
-		inbox:     newQueue(), notes: newQueue(), actorDone: make(chan struct{}), notesDone: make(chan struct{}),
+		paired:       o.Metrics.Gauge("commsbroker_runner_paired", "1 while a Google Messages session is paired, 0 otherwise."),
+		connected:    o.Metrics.Gauge("commsbroker_runner_connected", "1 while the engine is connected to Google Messages, 0 otherwise."),
+		stateGauge:   o.Metrics.GaugeVec("commsbroker_runner_engine_state", "1 for the engine's current state and disconnect reason, 0 for states it has left.", "state", "reason"),
+		refusedTotal: o.Metrics.CounterVec("commsbroker_runner_ingest_refused_total", "Events refused and left unacknowledged for redelivery, by reason.", "reason"),
+		droppedTotal: o.Metrics.CounterVec("commsbroker_runner_ingest_dropped_total", "Payloads the client dropped on purpose and acknowledged, by reason.", "reason"),
+		inbox:        newQueue(), notes: newQueue(), actorDone: make(chan struct{}), notesDone: make(chan struct{}),
 	}
-	e.sv.state = StateUnpaired
-	e.snap.Store(&Status{State: StateUnpaired})
+	e.flight.init()
+	e.sv.state, e.sv.since = StateUnpaired, o.Clock.Now()
+	e.publish0()
 	go e.inbox.run(e.actorDone)
 	go e.notes.run(e.notesDone)
 	return e, nil
@@ -178,7 +188,7 @@ func (e *Engine) Stop() {
 }
 
 func (e *Engine) PairQR(ctx context.Context) (string, error) {
-	return e.pair(ctx, func(pctx context.Context, epoch uint64) (string, error) {
+	return e.pair(ctx, func(pctx context.Context, epoch uint64) (string, time.Time, error) {
 		return e.client.PairQR(pctx, epoch)
 	}, false)
 }
@@ -191,8 +201,9 @@ func (e *Engine) PairGoogle(ctx context.Context, cookies map[string]string) (str
 	for k, v := range cookies {
 		jar[k] = v
 	}
-	return e.pair(ctx, func(pctx context.Context, epoch uint64) (string, error) {
-		return e.client.PairGoogle(pctx, epoch, jar)
+	return e.pair(ctx, func(pctx context.Context, epoch uint64) (string, time.Time, error) {
+		code, err := e.client.PairGoogle(pctx, epoch, jar)
+		return code, time.Time{}, err
 	}, true)
 }
 
@@ -217,7 +228,7 @@ func cookieSafe(s string) bool {
 	return true
 }
 
-func (e *Engine) pair(ctx context.Context, start func(context.Context, uint64) (string, error), emoji bool) (string, error) {
+func (e *Engine) pair(ctx context.Context, start func(context.Context, uint64) (string, time.Time, error), emoji bool) (string, error) {
 	var (
 		pctx  context.Context
 		epoch uint64
@@ -233,15 +244,16 @@ func (e *Engine) pair(ctx context.Context, start func(context.Context, uint64) (
 		return "", err
 	}
 	type result struct {
-		code string
-		err  error
+		code    string
+		expires time.Time
+		err     error
 	}
 	done := make(chan result, 1)
 	safego.Go("engine.pair", func() {
 		var r result
 		r.err = safego.Call("engine.pair", func() error {
 			var err error
-			r.code, err = start(pctx, epoch)
+			r.code, r.expires, err = start(pctx, epoch)
 			return err
 		})
 		done <- r
@@ -249,22 +261,79 @@ func (e *Engine) pair(ctx context.Context, start func(context.Context, uint64) (
 	select {
 	case r := <-done:
 		if r.err != nil || r.code == "" {
-			e.post(func() { e.endPairing(epoch, RejectFailed) })
+			e.post(func() { e.endPairing(epoch, RejectEngineError) })
+			if pctx.Err() != nil && ctx.Err() == nil {
+				return "", ErrPairingCancelled
+			}
 			e.log.Warn("pairing failed", slog.String("event", "pair_failed"), slog.String("error_type", fmt.Sprintf("%T", r.err)))
 			return "", ErrPairFailed
 		}
 		if emoji {
+			e.post(func() { e.issued(epoch, func(n Notifier, deadline time.Time) { n.PairingEmoji(r.code, deadline) }) })
+		} else {
 			e.post(func() {
-				if e.sv.pairing != nil && e.sv.pairing.epoch == epoch {
-					e.note(func(n Notifier) { n.PairingEmoji(r.code) })
-				}
+				e.issued(epoch, func(n Notifier, deadline time.Time) { n.PairingQR(r.code, earliest(r.expires, deadline)) })
 			})
 		}
 		return r.code, nil
 	case <-ctx.Done():
-		e.post(func() { e.endPairing(epoch, RejectAborted) })
+		e.post(func() { e.endPairing(epoch, RejectCancelled) })
 		return "", ctx.Err()
 	}
+}
+
+func earliest(t, limit time.Time) time.Time {
+	if t.IsZero() || t.After(limit) {
+		return limit
+	}
+	return t
+}
+
+func (e *Engine) CancelPair() {
+	if !e.started.Load() {
+		return
+	}
+	e.call(e.cancelPairing)
+}
+
+func (e *Engine) Connect() error {
+	if !e.started.Load() {
+		return ErrNotStarted
+	}
+	var err error
+	if !e.call(func() { err = e.connect() }) {
+		return ErrStopped
+	}
+	return err
+}
+
+func (e *Engine) Logout(ctx context.Context) error {
+	if !e.started.Load() {
+		return ErrNotStarted
+	}
+	var (
+		done <-chan error
+		err  error
+	)
+	if !e.call(func() { done, err = e.logout() }) {
+		return ErrStopped
+	}
+	if err != nil || done == nil {
+		return err
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (e *Engine) Pending() int { return e.flight.count() }
+
+func (e *Engine) Drain(ctx context.Context) error {
+	e.draining.Store(true)
+	return e.flight.wait(ctx)
 }
 
 func (e *Engine) Reconnect() error {
@@ -278,25 +347,9 @@ func (e *Engine) Reconnect() error {
 	return err
 }
 
-func NewSendID() string {
-	var b [16]byte
-	fillRandom(b[:])
-	b[6] = (b[6] & 0x0f) | 0x40
-	b[8] = (b[8] & 0x3f) | 0x80
-	const hex = "0123456789abcdef"
-	out := make([]byte, 0, 36)
-	for i, c := range b {
-		if i == 4 || i == 6 || i == 8 || i == 10 {
-			out = append(out, '-')
-		}
-		out = append(out, hex[c>>4], hex[c&0x0f])
-	}
-	return string(out)
-}
-
 func validSend(req SendRequest) bool {
 	switch {
-	case req.ID == "" || len(req.ID) > maxSendIDLen || !printableASCII(req.ID):
+	case !ValidWireID(req.ID):
 		return false
 	case req.Chat.IsZero():
 		return false
@@ -441,11 +494,17 @@ func (e *Engine) onClientEvent(ev Event) (taken bool) {
 		}
 	}()
 	if e.stopped.Load() {
+		if IsData(ev) {
+			e.refusedTotal.With(refusedStopping).Inc()
+		}
 		return false
 	}
 	switch ev := ev.(type) {
 	case Message, Edit, Revoke, Conversation:
 		return e.deliverData(ev)
+	case Dropped:
+		e.droppedTotal.With(ev.Reason.label()).Inc()
+		return true
 	case SessionChanged:
 		e.note(func(n Notifier) { n.SessionChanged() })
 		e.post(e.publish)
@@ -456,8 +515,21 @@ func (e *Engine) onClientEvent(ev Event) (taken bool) {
 	}
 }
 
+const (
+	refusedOwnerCheck = "owner_check"
+	refusedSink       = "sink"
+	refusedStopping   = "stopping"
+)
+
 func (e *Engine) deliverData(ev Event) bool {
+	e.flight.add()
+	defer e.flight.done()
+	if e.draining.Load() {
+		e.refusedTotal.With(refusedStopping).Inc()
+		return false
+	}
 	if !e.admit.admit() {
+		e.refusedTotal.With(refusedOwnerCheck).Inc()
 		return false
 	}
 	ok := false
@@ -468,7 +540,55 @@ func (e *Engine) deliverData(ev Event) bool {
 		ok = false
 	}
 	if !ok {
+		e.refusedTotal.With(refusedSink).Inc()
 		e.post(e.sinkRefused)
 	}
 	return ok
+}
+
+type inflight struct {
+	mu   sync.Mutex
+	n    int
+	idle chan struct{}
+}
+
+func (f *inflight) init() {
+	f.idle = make(chan struct{})
+	close(f.idle)
+}
+
+func (f *inflight) add() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.n == 0 {
+		f.idle = make(chan struct{})
+	}
+	f.n++
+}
+
+func (f *inflight) done() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.n--
+	if f.n == 0 {
+		close(f.idle)
+	}
+}
+
+func (f *inflight) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.n
+}
+
+func (f *inflight) wait(ctx context.Context) error {
+	f.mu.Lock()
+	idle := f.idle
+	f.mu.Unlock()
+	select {
+	case <-idle:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }

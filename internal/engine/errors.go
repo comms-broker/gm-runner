@@ -10,7 +10,7 @@ var (
 	ErrAlreadyPaired        = errors.New("engine: a session is already paired")
 	ErrPairingNotAllowed    = errors.New("engine: pairing is allowed only while unpaired")
 	ErrPairingInProgress    = errors.New("engine: a pairing attempt is already in progress")
-	ErrPairRateLimited      = errors.New("engine: three pairing attempts were made in the last hour")
+	ErrPairingCancelled     = errors.New("engine: the pairing was cancelled")
 	ErrPairFailed           = errors.New("engine: pairing failed")
 	ErrInvalidCookies       = errors.New("engine: invalid Google account cookies")
 	ErrOwnerMismatch        = errors.New("engine: the session does not belong to the expected number")

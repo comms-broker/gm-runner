@@ -440,7 +440,7 @@ func (c *Client) abandon(p *pairing) {
 	p.poll.close()
 }
 
-func (c *Client) PairQR(ctx context.Context, epoch uint64) (string, error) {
+func (c *Client) PairQR(ctx context.Context, epoch uint64) (string, time.Time, error) {
 	auth := libgm.NewAuthData()
 	poll := newPoller(false)
 	cli, _ := c.newLibgmPoller(auth, poll)
@@ -455,16 +455,16 @@ func (c *Client) PairQR(ctx context.Context, epoch uint64) (string, error) {
 	cli.PairCallback.Store(&callback)
 	p, err := c.beginPairing(epoch, cli, poll)
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 	if err := cli.FetchConfig(ctx); err != nil {
 		c.abandon(p)
-		return "", err
+		return "", time.Time{}, err
 	}
 	qr, err := cli.StartLogin(ctx)
 	if err != nil {
 		c.abandon(p)
-		return "", err
+		return "", time.Time{}, err
 	}
 	safego.Go("gm.pair_qr", func() {
 		ticker := time.NewTicker(QRRefreshInterval)
@@ -483,11 +483,11 @@ func (c *Client) PairQR(ctx context.Context, epoch uint64) (string, error) {
 					c.log.Warn("refreshing the pairing QR code failed", slog.String("event", "qr_refresh_failed"), slog.Any("error", err))
 					continue
 				}
-				c.emit(engine.PairingQR{Epoch: epoch, Payload: next})
+				c.emit(engine.PairingQR{Epoch: epoch, Payload: next, ExpiresAt: time.Now().Add(QRRefreshInterval)})
 			}
 		}
 	})
-	return qr, nil
+	return qr, time.Now().Add(QRRefreshInterval), nil
 }
 
 func (c *Client) PairGoogle(ctx context.Context, epoch uint64, cookies map[string]string) (string, error) {

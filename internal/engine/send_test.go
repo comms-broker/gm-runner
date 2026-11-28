@@ -2,7 +2,9 @@ package engine_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -44,9 +46,10 @@ func TestSendOutcomes(t *testing.T) {
 			h.c.mu.Lock()
 			h.c.sendFn = tt.fn
 			h.c.mu.Unlock()
-			sent, err := h.e.Send(context.Background(), engine.SendRequest{ID: "4a8c1d2e-0000-4000-8000-000000000001", Chat: c, Text: "hello"})
+			id := engine.WireID("snd_0123456789abcdef")
+			sent, err := h.e.Send(context.Background(), engine.SendRequest{ID: id, Chat: c, Text: "hello"})
 			if tt.want == nil {
-				if err != nil || sent.ID != "4a8c1d2e-0000-4000-8000-000000000001" || sent.Chat != c || !sent.Timestamp.Equal(h.clock.Now()) {
+				if err != nil || sent.ID != id || sent.Chat != c || !sent.Timestamp.Equal(h.clock.Now()) {
 					t.Fatalf("Send = %+v, %v", sent, err)
 				}
 			} else if !errors.Is(err, tt.want) {
@@ -67,15 +70,18 @@ func TestSendValidation(t *testing.T) {
 	h.start(0)
 	h.connected()
 	c := chat(t, "42")
+	id := engine.WireID("snd_0123456789abcdef")
 	for _, req := range []engine.SendRequest{
 		{Chat: c, Text: "x"},
-		{ID: "id with space", Chat: c, Text: "x"},
-		{ID: strings.Repeat("a", 200), Chat: c, Text: "x"},
-		{ID: "a", Text: "x"},
-		{ID: "a", Chat: c, Text: "   "},
-		{ID: "a", Chat: c, Text: "bad \xff utf8"},
-		{ID: "a", Chat: c, Text: strings.Repeat("x", engine.MaxSendText+1)},
-		{ID: "a", Chat: c, Text: "x", ReplyTo: "reply id"},
+		{ID: "snd_0123456789abcdef", Chat: c, Text: "x"},
+		{ID: "tmp_12345678901", Chat: c, Text: "x"},
+		{ID: "tmp_1234567890123", Chat: c, Text: "x"},
+		{ID: "tmp_12345678901x", Chat: c, Text: "x"},
+		{ID: id, Text: "x"},
+		{ID: id, Chat: c, Text: "   "},
+		{ID: id, Chat: c, Text: "bad \xff utf8"},
+		{ID: id, Chat: c, Text: strings.Repeat("x", engine.MaxSendText+1)},
+		{ID: id, Chat: c, Text: "x", ReplyTo: "reply id"},
 	} {
 		if _, err := h.e.Send(context.Background(), req); !errors.Is(err, engine.ErrInvalidSend) || engine.SendOutcome(err) != "invalid" {
 			t.Fatalf("Send(%+v) = %v, want ErrInvalidSend", req, err)
@@ -87,7 +93,7 @@ func TestSendRefusedUnlessConnected(t *testing.T) {
 	h := newHarness(t, newMock(true, owner))
 	h.start(0)
 	call := h.c.nextConnect(t)
-	req := engine.SendRequest{ID: "a", Chat: chat(t, "1"), Text: "x"}
+	req := engine.SendRequest{ID: engine.WireID("a"), Chat: chat(t, "1"), Text: "x"}
 	if _, err := h.e.Send(context.Background(), req); !errors.Is(err, engine.ErrNotConnected) {
 		t.Fatalf("Send while connecting = %v", err)
 	}
@@ -113,11 +119,11 @@ func TestSendIsOneAtATime(t *testing.T) {
 	h.c.mu.Unlock()
 	done := make(chan error, 1)
 	go func() {
-		_, err := h.e.Send(context.Background(), engine.SendRequest{ID: "a", Chat: chat(t, "1"), Text: "x"})
+		_, err := h.e.Send(context.Background(), engine.SendRequest{ID: engine.WireID("a"), Chat: chat(t, "1"), Text: "x"})
 		done <- err
 	}()
 	<-entered
-	if _, err := h.e.Send(context.Background(), engine.SendRequest{ID: "b", Chat: chat(t, "1"), Text: "y"}); !errors.Is(err, engine.ErrSendBusy) || engine.SendOutcome(err) != "busy" {
+	if _, err := h.e.Send(context.Background(), engine.SendRequest{ID: engine.WireID("b"), Chat: chat(t, "1"), Text: "y"}); !errors.Is(err, engine.ErrSendBusy) || engine.SendOutcome(err) != "busy" {
 		t.Fatalf("concurrent Send = %v, want ErrSendBusy", err)
 	}
 	close(release)
@@ -126,14 +132,38 @@ func TestSendIsOneAtATime(t *testing.T) {
 	}
 }
 
-func TestNewSendID(t *testing.T) {
-	seen := map[string]bool{}
-	for range 100 {
-		id := engine.NewSendID()
-		if len(id) != 36 || id[14] != '4' || !strings.ContainsAny(id[19:20], "89ab") || strings.Count(id, "-") != 4 || seen[id] {
-			t.Fatalf("NewSendID = %q", id)
+func TestWireIDMatchesTheContractVectors(t *testing.T) {
+	raw, err := os.ReadFile("../../proto/testdata/seal_vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vectors struct {
+		WireIDs []struct {
+			SendID string `json:"send_id"`
+			GM     string `json:"gm"`
+		} `json:"wire_ids"`
+	}
+	if err := json.Unmarshal(raw, &vectors); err != nil {
+		t.Fatal(err)
+	}
+	if len(vectors.WireIDs) == 0 {
+		t.Fatal("no wire id vectors")
+	}
+	for _, v := range vectors.WireIDs {
+		if v.GM == "" {
+			t.Fatalf("vector for %q has no gm wire id", v.SendID)
 		}
-		seen[id] = true
+		if got := engine.WireID(v.SendID); got != v.GM {
+			t.Fatalf("WireID(%q) = %q, want %q", v.SendID, got, v.GM)
+		}
+		if !engine.ValidWireID(v.GM) {
+			t.Fatalf("ValidWireID(%q) = false", v.GM)
+		}
+	}
+	for _, bad := range []string{"", "tmp_", "tmp_11263267323", "tmp_1126326732321", "TMP_112632673232", "tmp_11263267323a", "112632673232"} {
+		if engine.ValidWireID(bad) {
+			t.Fatalf("ValidWireID(%q) = true", bad)
+		}
 	}
 }
 

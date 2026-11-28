@@ -3,11 +3,14 @@ package fake
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"slices"
 	"strconv"
 	"sync"
@@ -40,6 +43,7 @@ type Options struct {
 type session struct {
 	Version int      `json:"v"`
 	Fake    bool     `json:"fake"`
+	Account string   `json:"account"`
 	Numbers []string `json:"numbers,omitempty"`
 }
 
@@ -101,7 +105,10 @@ func New(s *Script, o Options) (*Client, error) {
 		if err := json.Unmarshal(o.Session, &sess); err != nil || sess.Version != sessionVersion || !sess.Fake {
 			return nil, ErrBadSession
 		}
-		c.paired, c.numbers = true, sess.Numbers
+		if e164, ok := engine.NormalizeE164(sess.Account); !ok || e164 != sess.Account {
+			return nil, ErrBadSession
+		}
+		c.paired, c.account, c.numbers = true, sess.Account, sess.Numbers
 	case s.Paired:
 		c.paired = true
 		if !s.NumbersUnknown {
@@ -136,7 +143,7 @@ func (c *Client) Session() ([]byte, error) {
 	if !c.paired {
 		return nil, nil
 	}
-	return json.Marshal(session{Version: sessionVersion, Fake: true, Numbers: c.numbers})
+	return json.Marshal(session{Version: sessionVersion, Fake: true, Account: c.account, Numbers: c.numbers})
 }
 
 func (c *Client) OnEvent(handler func(engine.Event) bool) func() {
@@ -397,6 +404,9 @@ func (c *Client) message(s *MessageStep) engine.Message {
 		Chat: mustChat(s.Chat), ID: s.ID, Sender: sender, SenderKey: key, FromMe: s.FromMe, Timestamp: time.Now().UTC(),
 		Protocol: c.protocol(s.Chat), Text: s.Text, ReplyTo: s.ReplyTo,
 	}
+	if s.SendID != "" {
+		m.SendID = engine.WireID(s.SendID)
+	}
 	media := ""
 	if a := s.Attachment; a != nil {
 		id := mediaID(s.ID)
@@ -453,28 +463,38 @@ func (c *Client) pairing(ctx context.Context, epoch uint64) error {
 	return nil
 }
 
-func qrPayload(epoch uint64, n int) string {
-	return fmt.Sprintf("fake-qr:%d:%d", epoch, n)
+func qrPayload() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return "fake-qr:" + hex.EncodeToString(b[:])
 }
 
-func (c *Client) PairQR(ctx context.Context, epoch uint64) (string, error) {
+func pairingEmoji() string {
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(len(pairingEmojis))))
+	if err != nil {
+		return pairingEmojis[0]
+	}
+	return pairingEmojis[n.Int64()]
+}
+
+func (c *Client) PairQR(ctx context.Context, epoch uint64) (string, time.Time, error) {
 	if err := c.pairing(ctx, epoch); err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 	refreshes := c.script.QRRefreshes
 	step := time.Duration(c.script.PairDelay()) * time.Millisecond / time.Duration(refreshes+1)
 	safego.Go("fake.pair", func() {
-		for i := 1; i <= refreshes; i++ {
+		for range refreshes {
 			if !pause(ctx, step) {
 				return
 			}
-			c.emit(engine.PairingQR{Epoch: epoch, Payload: qrPayload(epoch, i)})
+			c.emit(engine.PairingQR{Epoch: epoch, Payload: qrPayload(), ExpiresAt: time.Now().Add(step)})
 		}
 		if pause(ctx, step) {
-			c.commit(ctx, epoch)
+			c.finish(ctx, epoch)
 		}
 	})
-	return qrPayload(epoch, 0), nil
+	return qrPayload(), time.Now().Add(step), nil
 }
 
 func (c *Client) PairGoogle(ctx context.Context, epoch uint64, cookies map[string]string) (string, error) {
@@ -487,10 +507,18 @@ func (c *Client) PairGoogle(ctx context.Context, epoch uint64, cookies map[strin
 	delay := time.Duration(c.script.PairDelay()) * time.Millisecond
 	safego.Go("fake.pair", func() {
 		if pause(ctx, delay) {
-			c.commit(ctx, epoch)
+			c.finish(ctx, epoch)
 		}
 	})
-	return pairingEmojis[epoch%uint64(len(pairingEmojis))], nil
+	return pairingEmoji(), nil
+}
+
+func (c *Client) finish(ctx context.Context, epoch uint64) {
+	if c.script.PairOutcome() == PairTimeout {
+		c.emit(engine.PairingFailed{Epoch: epoch, Reason: engine.RejectTimeout})
+		return
+	}
+	c.commit(ctx, epoch)
 }
 
 func (c *Client) commit(ctx context.Context, epoch uint64) {

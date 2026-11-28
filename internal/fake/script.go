@@ -36,6 +36,11 @@ const (
 )
 
 const (
+	PairSuccess = "success"
+	PairTimeout = "timeout"
+)
+
+const (
 	StopReplaced       = "replaced"
 	StopLoggedOut      = "logged_out"
 	StopConnectFailure = "connect_failure"
@@ -54,11 +59,16 @@ type Script struct {
 	NumbersUnknown  bool        `json:"numbers_unknown,omitempty"`
 	Paired          bool        `json:"paired,omitempty"`
 	IntervalMS      *int        `json:"interval_ms,omitempty"`
-	PairDelayMS     *int        `json:"pair_delay_ms,omitempty"`
+	Pair            *PairScript `json:"pair,omitempty"`
 	QRRefreshes     int         `json:"qr_refreshes,omitempty"`
 	ConnectFailures int         `json:"connect_failures,omitempty"`
 	Send            *SendScript `json:"send,omitempty"`
 	Steps           []Step      `json:"steps"`
+}
+
+type PairScript struct {
+	Outcome string `json:"outcome"`
+	DelayMS *int   `json:"delay_ms,omitempty"`
 }
 
 type SendScript struct {
@@ -96,6 +106,7 @@ type MessageStep struct {
 	ID         string          `json:"id"`
 	From       string          `json:"from,omitempty"`
 	FromMe     bool            `json:"from_me,omitempty"`
+	SendID     string          `json:"send_id,omitempty"`
 	Text       string          `json:"text,omitempty"`
 	ReplyTo    string          `json:"reply_to,omitempty"`
 	Attachment *AttachmentStep `json:"attachment,omitempty"`
@@ -161,10 +172,17 @@ func (s *Script) Interval() int {
 }
 
 func (s *Script) PairDelay() int {
-	if s.PairDelayMS == nil {
+	if s.Pair == nil || s.Pair.DelayMS == nil {
 		return DefaultPairDelayMS
 	}
-	return *s.PairDelayMS
+	return *s.Pair.DelayMS
+}
+
+func (s *Script) PairOutcome() string {
+	if s.Pair == nil {
+		return PairSuccess
+	}
+	return s.Pair.Outcome
 }
 
 type scriptState struct {
@@ -181,8 +199,8 @@ func (s *Script) validate() error {
 	if s.IntervalMS != nil && (*s.IntervalMS < 1 || *s.IntervalMS > maxIntervalMS) {
 		return fmt.Errorf("interval_ms must be between 1 and %d", maxIntervalMS)
 	}
-	if s.PairDelayMS != nil && (*s.PairDelayMS < 1 || *s.PairDelayMS > maxDelayMS) {
-		return fmt.Errorf("pair_delay_ms must be between 1 and %d", maxDelayMS)
+	if err := s.Pair.validate(); err != nil {
+		return err
 	}
 	if s.QRRefreshes < 0 || s.QRRefreshes > maxRefreshes {
 		return fmt.Errorf("qr_refreshes must be between 0 and %d", maxRefreshes)
@@ -204,6 +222,19 @@ func (s *Script) validate() error {
 		if err := s.Steps[i].validate(&st); err != nil {
 			return fmt.Errorf("step %d: %w", i, err)
 		}
+	}
+	return nil
+}
+
+func (p *PairScript) validate() error {
+	if p == nil {
+		return nil
+	}
+	if p.Outcome != PairSuccess && p.Outcome != PairTimeout {
+		return fmt.Errorf("pair.outcome %q is not one of success, timeout", p.Outcome)
+	}
+	if p.DelayMS != nil && (*p.DelayMS < 1 || *p.DelayMS > maxDelayMS) {
+		return fmt.Errorf("pair.delay_ms must be between 1 and %d", maxDelayMS)
 	}
 	return nil
 }
@@ -326,10 +357,15 @@ func (m *MessageStep) validate(st *scriptState) error {
 		return errors.New("message.from and message.from_me are exclusive")
 	case !m.FromMe && m.From == "":
 		return errors.New("message.from is required unless message.from_me is set")
+	case !m.FromMe && m.SendID != "":
+		return errors.New("message.send_id is allowed only with message.from_me")
 	case !m.FromMe:
 		if !hasParticipant(conv, m.From) {
 			return fmt.Errorf("message.from %q is not a participant of chat %q", m.From, m.Chat)
 		}
+	}
+	if len(m.SendID) > 128 || strings.ContainsAny(m.SendID, " \t\r\n") {
+		return errors.New("message.send_id must be at most 128 characters without spaces")
 	}
 	if m.ReplyTo != "" {
 		if _, ok := st.messages[m.ReplyTo]; !ok {

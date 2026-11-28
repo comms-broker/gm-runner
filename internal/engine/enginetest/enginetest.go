@@ -97,11 +97,13 @@ func Eventually(t testing.TB, cond func() bool, what string, args ...any) {
 }
 
 type Note struct {
-	Kind    string
-	Status  engine.Status
-	Payload string
-	Reason  engine.RejectReason
-	Attempt int
+	Kind      string
+	Status    engine.Status
+	Payload   string
+	ExpiresAt time.Time
+	Identity  string
+	Reason    engine.RejectReason
+	Attempt   int
 }
 
 type Recorder struct {
@@ -115,10 +117,21 @@ func (r *Recorder) add(n Note) {
 	r.notes = append(r.notes, n)
 }
 
-func (r *Recorder) StateChanged(s engine.Status) { r.add(Note{Kind: "state", Status: s}) }
-func (r *Recorder) PairingQR(p string)           { r.add(Note{Kind: "qr", Payload: p}) }
-func (r *Recorder) PairingEmoji(e string)        { r.add(Note{Kind: "emoji", Payload: e}) }
-func (r *Recorder) PairingSucceeded()            { r.add(Note{Kind: "paired"}) }
+func (r *Recorder) StateChanged(s engine.Status) {
+	s.Since = time.Time{}
+	r.add(Note{Kind: "state", Status: s})
+}
+
+func (r *Recorder) PairingQR(p string, expiresAt time.Time) {
+	r.add(Note{Kind: "qr", Payload: p, ExpiresAt: expiresAt})
+}
+
+func (r *Recorder) PairingEmoji(e string, expiresAt time.Time) {
+	r.add(Note{Kind: "emoji", Payload: e, ExpiresAt: expiresAt})
+}
+
+func (r *Recorder) PairingSucceeded(identity string) { r.add(Note{Kind: "paired", Identity: identity}) }
+
 func (r *Recorder) PairingRejected(reason engine.RejectReason) {
 	r.add(Note{Kind: "rejected", Reason: reason})
 }
@@ -145,6 +158,16 @@ func (r *Recorder) Has(want Note) bool {
 	return slices.Contains(r.Notes(), want)
 }
 
+func (r *Recorder) Find(kind string) []Note {
+	var out []Note
+	for _, n := range r.Notes() {
+		if n.Kind == kind {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
 func (r *Recorder) States() []engine.Status {
 	var out []engine.Status
 	for _, n := range r.Notes() {
@@ -169,10 +192,14 @@ func (r *Recorder) WaitFor(t testing.TB, want Note) {
 func WaitStatus(t testing.TB, e *engine.Engine, want engine.Status) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
-	for e.Status() != want {
+	for !SameState(e.Status(), want) {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for status %+v, have %+v", want, e.Status())
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+func SameState(have, want engine.Status) bool {
+	return have.State == want.State && have.Reason == want.Reason && have.Paired == want.Paired
 }

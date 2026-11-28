@@ -114,9 +114,9 @@ func eventCause(evt any) error {
 func pairingFailure(err error) engine.RejectReason {
 	switch {
 	case errors.Is(err, libgm.ErrIncorrectEmoji), errors.Is(err, libgm.ErrPairingCancelled):
-		return engine.RejectDeclined
+		return engine.RejectCancelled
 	case errors.Is(err, libgm.ErrPairingTimeout):
 		return engine.RejectTimeout
 	}
-	return engine.RejectFailed
+	return engine.RejectEngineError
 }

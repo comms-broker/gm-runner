@@ -33,12 +33,22 @@ and Google-account pairing yields an account e-mail and a phone id.
   exactly like a mismatch: `disconnected(owner_mismatch)`, a `PairingRejected` notification,
   a remote unpair retried with backoff until it succeeds, the session wiped, then
   `unpaired`.
+- Rejections reach the notifier only with the contract's reasons: `owner_mismatch`,
+  `timeout`, `cancelled`, `already_paired`, `unsupported_method`, `engine_error`. An owner
+  that is never seen (formerly `owner_unknown`) is reported as `owner_mismatch` and logged
+  with the event `owner_unknown`. A pairing that completes after its attempt ended
+  (formerly `superseded`) is unpaired and reported with the reason that ended the attempt,
+  `timeout` when the engine does not know it. A declined or wrong emoji and a caller that
+  gives up are `cancelled`; client failures are `engine_error`.
+- Pairing attempts are not rate limited by the runner; the gateway's control plane limits
+  them.
 
 ## Consequences
 
 - Phones whose SIM does not expose its MSISDN and that have no conversation with a numbered
   self participant cannot be paired. This is the intended fail-closed behaviour; operators
-  see `owner_unknown` rather than a silently unverified session.
+  see `owner_mismatch` and the `owner_unknown` log event rather than a silently unverified
+  session.
 - A phone that later reports complete SIM data without the expected number (SIM swap) is
   rejected and unpaired. A phone whose settings list a SIM without a readable number never
   produces a complete set, so a later swap on such a phone is not detected from SIM data.

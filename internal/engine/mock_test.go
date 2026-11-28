@@ -41,6 +41,7 @@ type mockClient struct {
 	logoutErrs  []error
 	pairs       []pairCall
 	pairCode    string
+	qrExpiry    time.Time
 	pairErr     error
 	pairBlock   chan struct{}
 	sendFn      func(context.Context, engine.SendRequest) (engine.Sent, error)
@@ -95,8 +96,11 @@ func (m *mockClient) Disconnect() {
 	m.disconnects++
 }
 
-func (m *mockClient) PairQR(ctx context.Context, epoch uint64) (string, error) {
-	return m.pair(ctx, epoch, nil)
+func (m *mockClient) PairQR(ctx context.Context, epoch uint64) (string, time.Time, error) {
+	code, err := m.pair(ctx, epoch, nil)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return code, m.qrExpiry, err
 }
 
 func (m *mockClient) PairGoogle(ctx context.Context, epoch uint64, cookies map[string]string) (string, error) {
@@ -226,9 +230,17 @@ type sinkRecorder struct {
 	events []engine.Event
 	accept bool
 	panics bool
+	hook   func(engine.Event)
 }
 
 func (s *sinkRecorder) take(ev engine.Event) bool {
+	s.mu.Lock()
+	hook := s.hook
+	s.hook = nil
+	s.mu.Unlock()
+	if hook != nil {
+		hook(ev)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.panics {

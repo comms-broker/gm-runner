@@ -20,9 +20,10 @@ func script(steps ...string) string {
 func TestParseScriptAccepts(t *testing.T) {
 	tests := []string{
 		`{"steps": []}`,
-		`{"account": "+15550100099", "numbers_unknown": true, "paired": true, "interval_ms": 1, "pair_delay_ms": 5, "qr_refreshes": 2, "connect_failures": 3, "send": {"outcome": "rejected", "code": "failure_4", "delay_ms": 10}, "steps": []}`,
+		`{"account": "+15550100099", "numbers_unknown": true, "paired": true, "interval_ms": 1, "pair": {"outcome": "timeout", "delay_ms": 5}, "qr_refreshes": 2, "connect_failures": 3, "send": {"outcome": "rejected", "code": "failure_4", "delay_ms": 10}, "steps": []}`,
 		script(conv1, `{"message": {"chat": "1", "id": "a", "from": "+15550100021", "text": "hi"}}`, `{"edit": {"chat": "1", "id": "a", "text": "hey"}}`, `{"revoke": {"chat": "1", "id": "a"}}`),
-		script(conv1, `{"message": {"chat": "1", "id": "a", "from_me": true, "text": "hi"}}`, `{"message": {"chat": "1", "id": "b", "from": "+1 555 010 0021", "reply_to": "a", "attachment": {"mime_type": "image/png", "data_base64": "AQID"}}}`),
+		script(conv1, `{"message": {"chat": "1", "id": "a", "from_me": true, "send_id": "snd_0123456789abcdef", "text": "hi"}}`, `{"message": {"chat": "1", "id": "b", "from": "+1 555 010 0021", "reply_to": "a", "attachment": {"mime_type": "image/png", "data_base64": "AQID"}}}`),
+		`{"pair": {"outcome": "success"}, "steps": []}`,
 		script(`{"disconnect": {}}`, `{"stop": "replaced"}`, `{"stop": "logged_out"}`, `{"stop": "connect_failure"}`, `{"stop": "outdated"}`, `{"phone": "unreachable"}`, `{"phone": "reachable"}`, `{"wait_ms": 5}`),
 		script(`{"conversation": {"id": "2", "group": true, "name": "G", "rcs": true, "participants": [{"address": "+15550100021"}, {"address": "SHORTCODE", "name": "S"}]}}`),
 	}
@@ -32,8 +33,8 @@ func TestParseScriptAccepts(t *testing.T) {
 		}
 	}
 	s, _ := fake.ParseScript([]byte(`{"steps": []}`))
-	if s.Interval() != fake.DefaultIntervalMS || s.PairDelay() != fake.DefaultPairDelayMS {
-		t.Fatalf("defaults = %d, %d", s.Interval(), s.PairDelay())
+	if s.Interval() != fake.DefaultIntervalMS || s.PairDelay() != fake.DefaultPairDelayMS || s.PairOutcome() != fake.PairSuccess {
+		t.Fatalf("defaults = %d, %d, %q", s.Interval(), s.PairDelay(), s.PairOutcome())
 	}
 }
 
@@ -50,7 +51,12 @@ func TestParseScriptRejects(t *testing.T) {
 		"national account":          `{"account": "5550100099", "steps": []}`,
 		"zero interval":             `{"interval_ms": 0, "steps": []}`,
 		"huge interval":             `{"interval_ms": 999999, "steps": []}`,
-		"zero pair delay":           `{"pair_delay_ms": 0, "steps": []}`,
+		"zero pair delay":           `{"pair": {"outcome": "success", "delay_ms": 0}, "steps": []}`,
+		"bad pair outcome":          `{"pair": {"outcome": "declined"}, "steps": []}`,
+		"pair without outcome":      `{"pair": {"delay_ms": 5}, "steps": []}`,
+		"retired pair_delay_ms":     `{"pair_delay_ms": 5, "steps": []}`,
+		"send_id on an incoming":    script(conv1, `{"message": {"chat": "1", "id": "a", "from": "+15550100021", "send_id": "snd_1", "text": "x"}}`),
+		"send_id with a space":      script(conv1, `{"message": {"chat": "1", "id": "a", "from_me": true, "send_id": "snd 1", "text": "x"}}`),
 		"negative refreshes":        `{"qr_refreshes": -1, "steps": []}`,
 		"too many refreshes":        `{"qr_refreshes": 101, "steps": []}`,
 		"negative failures":         `{"connect_failures": -1, "steps": []}`,

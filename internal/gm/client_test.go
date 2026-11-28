@@ -410,7 +410,7 @@ func TestStoredSessionAndWipe(t *testing.T) {
 		}
 		return true
 	})
-	if _, err := c.PairQR(context.Background(), 1); !errors.Is(err, engine.ErrAlreadyPaired) {
+	if _, _, err := c.PairQR(context.Background(), 1); !errors.Is(err, engine.ErrAlreadyPaired) {
 		t.Fatalf("PairQR while paired = %v", err)
 	}
 	c.Wipe()

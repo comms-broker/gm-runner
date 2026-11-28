@@ -67,7 +67,7 @@ func TestSendThroughLibgm(t *testing.T) {
 	cn := c.conn
 	c.mu.Unlock()
 	c.dispatch(cn, directRCS())
-	req := engine.SendRequest{ID: engine.NewSendID(), Chat: cid(t, "11"), Text: "hello there", ReplyTo: "m0"}
+	req := engine.SendRequest{ID: engine.WireID("snd_0123456789abcdef"), Chat: cid(t, "11"), Text: "hello there", ReplyTo: "m0"}
 	out, err := c.Send(context.Background(), req)
 	if err != nil || out.ID != req.ID || out.Chat != req.Chat || out.Timestamp.IsZero() {
 		t.Fatalf("Send = %+v, %v", out, err)
@@ -75,16 +75,16 @@ func TestSendThroughLibgm(t *testing.T) {
 	mu.Lock()
 	got := sent[0]
 	mu.Unlock()
-	if got.GetConversationID() != "11" || got.GetTmpID() != req.ID || got.GetMessagePayload().GetMessageInfo()[0].GetMessageContent().GetContent() != "hello there" || got.GetReply().GetMessageID() != "m0" {
+	if got.GetConversationID() != "11" || got.GetTmpID() != "tmp_112632673232" || got.GetMessagePayload().GetTmpID() != req.ID || got.GetMessagePayload().GetMessageInfo()[0].GetMessageContent().GetContent() != "hello there" || got.GetReply().GetMessageID() != "m0" {
 		t.Fatalf("on the wire: %v", got)
 	}
 	mu.Lock()
 	status = gmproto.SendMessageResponse_FAILURE_4
 	mu.Unlock()
-	if _, err := c.Send(context.Background(), engine.SendRequest{ID: engine.NewSendID(), Chat: cid(t, "20"), Text: "x"}); engine.RejectionCode(err) != "failure_4" {
+	if _, err := c.Send(context.Background(), engine.SendRequest{ID: engine.WireID("snd_ffffffffffffffff"), Chat: cid(t, "20"), Text: "x"}); engine.RejectionCode(err) != "failure_4" {
 		t.Fatalf("Send to a fetched conversation = %v", err)
 	}
-	if _, err := c.Send(context.Background(), engine.SendRequest{ID: engine.NewSendID(), Chat: cid(t, "404"), Text: "x"}); !errors.Is(err, engine.ErrRecipientUnavailable) {
+	if _, err := c.Send(context.Background(), engine.SendRequest{ID: engine.WireID("snd_00000000000000a1"), Chat: cid(t, "404"), Text: "x"}); !errors.Is(err, engine.ErrRecipientUnavailable) {
 		t.Fatalf("Send to a missing conversation = %v", err)
 	}
 }

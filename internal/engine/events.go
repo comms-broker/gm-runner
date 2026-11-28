@@ -16,14 +16,37 @@ const (
 type RejectReason string
 
 const (
-	RejectOwnerMismatch RejectReason = "owner_mismatch"
-	RejectOwnerUnknown  RejectReason = "owner_unknown"
-	RejectTimeout       RejectReason = "timeout"
-	RejectDeclined      RejectReason = "declined"
-	RejectFailed        RejectReason = "failed"
-	RejectAborted       RejectReason = "aborted"
-	RejectSuperseded    RejectReason = "superseded"
+	RejectOwnerMismatch     RejectReason = "owner_mismatch"
+	RejectTimeout           RejectReason = "timeout"
+	RejectCancelled         RejectReason = "cancelled"
+	RejectAlreadyPaired     RejectReason = "already_paired"
+	RejectUnsupportedMethod RejectReason = "unsupported_method"
+	RejectEngineError       RejectReason = "engine_error"
 )
+
+func (r RejectReason) valid() bool {
+	switch r {
+	case RejectOwnerMismatch, RejectTimeout, RejectCancelled, RejectAlreadyPaired, RejectUnsupportedMethod, RejectEngineError:
+		return true
+	}
+	return false
+}
+
+type DropReason string
+
+const (
+	DropResync  DropReason = "resync"
+	DropStatus  DropReason = "status"
+	DropInvalid DropReason = "invalid"
+)
+
+func (r DropReason) label() string {
+	switch r {
+	case DropResync, DropStatus, DropInvalid:
+		return string(r)
+	}
+	return "other"
+}
 
 type Attachment struct {
 	Kind     MediaKind
@@ -105,8 +128,9 @@ type (
 		Complete bool
 	}
 	PairingQR struct {
-		Epoch   uint64
-		Payload string
+		Epoch     uint64
+		Payload   string
+		ExpiresAt time.Time
 	}
 	PairingEmoji struct {
 		Epoch uint64
@@ -121,6 +145,7 @@ type (
 		Reason RejectReason
 	}
 	SessionChanged struct{}
+	Dropped        struct{ Reason DropReason }
 )
 
 func (Message) engineEvent()          {}
@@ -141,6 +166,7 @@ func (PairingEmoji) engineEvent()     {}
 func (Paired) engineEvent()           {}
 func (PairingFailed) engineEvent()    {}
 func (SessionChanged) engineEvent()   {}
+func (Dropped) engineEvent()          {}
 
 func IsData(ev Event) bool {
 	switch ev.(type) {

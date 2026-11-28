@@ -46,14 +46,21 @@ func TestClockFiresDueTimersInOrder(t *testing.T) {
 func TestRecorder(t *testing.T) {
 	r := &Recorder{}
 	r.StateChanged(engine.Status{State: engine.StateConnected})
-	r.PairingQR("q")
-	r.PairingEmoji("e")
-	r.PairingSucceeded()
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	r.PairingQR("q", at)
+	r.PairingEmoji("e", at)
+	r.PairingSucceeded("+15550100010")
 	r.PairingRejected(engine.RejectTimeout)
 	r.LogoutFailed(2)
 	r.SessionChanged()
 	if len(r.Notes()) != 7 || r.Count("qr") != 1 || len(r.States()) != 1 || !r.Has(Note{Kind: "logout_failed", Attempt: 2}) {
 		t.Fatalf("notes = %+v", r.Notes())
+	}
+	if !r.Has(Note{Kind: "qr", Payload: "q", ExpiresAt: at}) || r.Find("paired")[0].Identity != "+15550100010" {
+		t.Fatalf("notes = %+v", r.Notes())
+	}
+	if !SameState(engine.Status{State: engine.StateConnected, Since: at}, engine.Status{State: engine.StateConnected}) {
+		t.Fatal("SameState compared the time of the change")
 	}
 	r.WaitFor(t, Note{Kind: "rejected", Reason: engine.RejectTimeout})
 	Eventually(t, func() bool { return true }, "nothing")

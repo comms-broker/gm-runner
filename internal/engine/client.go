@@ -12,7 +12,7 @@ type Client interface {
 	Session() ([]byte, error)
 	Connect(ctx context.Context, epoch uint64) error
 	Disconnect()
-	PairQR(ctx context.Context, epoch uint64) (string, error)
+	PairQR(ctx context.Context, epoch uint64) (payload string, expiresAt time.Time, err error)
 	PairGoogle(ctx context.Context, epoch uint64, cookies map[string]string) (string, error)
 	Logout(ctx context.Context) error
 	Wipe()
@@ -67,9 +67,9 @@ func (l MediaLimits) withDefaults() MediaLimits {
 
 type Notifier interface {
 	StateChanged(Status)
-	PairingQR(payload string)
-	PairingEmoji(emoji string)
-	PairingSucceeded()
+	PairingQR(payload string, expiresAt time.Time)
+	PairingEmoji(emoji string, expiresAt time.Time)
+	PairingSucceeded(identity string)
 	PairingRejected(reason RejectReason)
 	LogoutFailed(attempt int)
 	SessionChanged()
@@ -77,10 +77,10 @@ type Notifier interface {
 
 type NopNotifier struct{}
 
-func (NopNotifier) StateChanged(Status)          {}
-func (NopNotifier) PairingQR(string)             {}
-func (NopNotifier) PairingEmoji(string)          {}
-func (NopNotifier) PairingSucceeded()            {}
-func (NopNotifier) PairingRejected(RejectReason) {}
-func (NopNotifier) LogoutFailed(int)             {}
-func (NopNotifier) SessionChanged()              {}
+func (NopNotifier) StateChanged(Status)            {}
+func (NopNotifier) PairingQR(string, time.Time)    {}
+func (NopNotifier) PairingEmoji(string, time.Time) {}
+func (NopNotifier) PairingSucceeded(string)        {}
+func (NopNotifier) PairingRejected(RejectReason)   {}
+func (NopNotifier) LogoutFailed(int)               {}
+func (NopNotifier) SessionChanged()                {}

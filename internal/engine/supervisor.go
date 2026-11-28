@@ -30,6 +30,7 @@ const (
 
 type pairingAttempt struct {
 	epoch     uint64
+	deadline  time.Time
 	cancel    context.CancelFunc
 	stopTimer func()
 }
@@ -42,6 +43,7 @@ type supervisor struct {
 
 	state  State
 	reason Reason
+	since  time.Time
 	epoch  uint64
 
 	connEpoch  uint64
@@ -59,10 +61,13 @@ type supervisor struct {
 	ownerStop  func()
 	justPaired bool
 
-	budget       bool
-	pairing      *pairingAttempt
-	pairAttempts []time.Time
-	loggingOut   bool
+	budget        bool
+	pairing       *pairingAttempt
+	ended         uint64
+	endedReason   RejectReason
+	loggingOut    bool
+	userLogout    bool
+	logoutWaiters []chan error
 }
 
 func (e *Engine) after(d time.Duration, fn func()) func() {
@@ -124,13 +129,17 @@ func (e *Engine) shutdown() {
 		s.stopBase()
 	}
 	e.admit.close()
-	e.setState(StateDisconnected, ReasonShutdown)
+	e.releaseLogoutWaiters(ErrStopped)
+	e.setState(StateDisconnected, reasonShutdown)
 }
 
 func (e *Engine) setState(state State, reason Reason) {
 	s := &e.sv
 	changed := s.state != state || s.reason != reason
 	s.state, s.reason = state, reason
+	if changed {
+		s.since = e.clock.Now()
+	}
 	st := e.publish0()
 	if !changed {
 		return
@@ -143,10 +152,23 @@ func (e *Engine) publish() { e.publish0() }
 
 func (e *Engine) publish0() Status {
 	s := &e.sv
-	st := Status{State: s.state, Reason: s.reason, Paired: e.clientPaired()}
+	st := Status{State: s.state, Reason: s.reason, Paired: e.clientPaired(), Since: s.since}
+	if st.Reason == reasonShutdown {
+		st.Reason = ReasonNone
+	}
+	if st.Paired && s.owner == ownerVerified {
+		st.Identity = e.owner
+	}
 	e.snap.Store(&st)
 	e.paired.Set(gauge(st.Paired))
 	e.connected.Set(gauge(st.State == StateConnected))
+	if label := [2]string{string(st.State), string(st.Reason)}; label != e.stateLabel {
+		if e.stateLabel[0] != "" {
+			e.stateGauge.With(e.stateLabel[0], e.stateLabel[1]).Set(0)
+		}
+		e.stateGauge.With(label[0], label[1]).Set(1)
+		e.stateLabel = label
+	}
 	return st
 }
 
@@ -225,7 +247,8 @@ func (e *Engine) armOwnerTimer() {
 	token := s.ownerToken
 	s.ownerStop = e.after(OwnerCheckWindow, func() {
 		if s.ownerToken == token && s.owner == ownerPending && !s.stopped {
-			e.rejectOwner(RejectOwnerUnknown)
+			e.log.Warn("the owner number was not seen in time", slog.String("event", "owner_unknown"))
+			e.rejectOwner(RejectOwnerMismatch)
 		}
 	})
 }
@@ -271,7 +294,8 @@ func (e *Engine) verifyOwner() {
 	refused := e.admit.openUp()
 	if s.justPaired {
 		s.justPaired = false
-		e.note(func(n Notifier) { n.PairingSucceeded() })
+		identity := e.owner
+		e.note(func(n Notifier) { n.PairingSucceeded(identity) })
 	}
 	if was == ownerPending && refused && s.phase != connNone {
 		e.dial()
@@ -397,7 +421,7 @@ func (e *Engine) startLogout() {
 				return e.client.Logout(call)
 			})
 			if err == nil {
-				e.post(e.loggedOutForOwner)
+				e.post(e.logoutDone)
 				return
 			}
 			if ctx.Err() != nil {
@@ -412,14 +436,72 @@ func (e *Engine) startLogout() {
 	})
 }
 
-func (e *Engine) loggedOutForOwner() {
+func (e *Engine) logoutDone() {
 	s := &e.sv
 	s.loggingOut = false
 	if s.stopped {
 		return
 	}
-	s.owner = ownerNone
-	e.setState(StateUnpaired, ReasonNone)
+	_ = safego.Call("engine.client", func() error {
+		e.client.Wipe()
+		return nil
+	})
+	s.owner, s.failures = ownerNone, 0
+	if s.userLogout {
+		s.userLogout = false
+		e.setState(StateDisconnected, ReasonLoggedOut)
+	} else {
+		e.setState(StateUnpaired, ReasonNone)
+	}
+	e.releaseLogoutWaiters(nil)
+}
+
+func (e *Engine) releaseLogoutWaiters(err error) {
+	s := &e.sv
+	for _, w := range s.logoutWaiters {
+		w <- err
+	}
+	s.logoutWaiters = nil
+}
+
+func (e *Engine) logout() (<-chan error, error) {
+	s := &e.sv
+	if s.stopped {
+		return nil, ErrStopped
+	}
+	e.cancelPairing()
+	if !s.loggingOut && !e.clientPaired() {
+		return nil, nil
+	}
+	done := make(chan error, 1)
+	s.logoutWaiters = append(s.logoutWaiters, done)
+	s.userLogout = true
+	if !s.loggingOut {
+		e.cancelRetry()
+		e.cancelOwnerTimer()
+		e.teardown()
+		s.justPaired, s.budget = false, false
+		e.admit.close()
+		e.log.Info("logging out", slog.String("event", "logout_started"))
+		e.startLogout()
+	}
+	e.setState(StateDisconnected, ReasonLoggedOut)
+	return done, nil
+}
+
+func (e *Engine) connect() error {
+	s := &e.sv
+	switch {
+	case s.stopped:
+		return ErrStopped
+	case s.loggingOut || s.owner == ownerFailed:
+		return ErrOwnerMismatch
+	case !e.clientPaired():
+		return ErrNotPaired
+	case s.state == StateConnecting, s.state == StateConnected, s.phase != connNone:
+		return nil
+	}
+	return e.reconnect()
 }
 
 func (e *Engine) handle(ev Event) {
@@ -463,21 +545,41 @@ func (e *Engine) handle(ev Event) {
 	case Paired:
 		e.paired0(ev)
 	case PairingQR:
-		if s.pairing != nil && s.pairing.epoch == ev.Epoch && ev.Payload != "" {
-			payload := ev.Payload
-			e.note(func(n Notifier) { n.PairingQR(payload) })
+		if ev.Payload != "" {
+			payload, expires := ev.Payload, ev.ExpiresAt
+			e.issued(ev.Epoch, func(n Notifier, deadline time.Time) { n.PairingQR(payload, earliest(expires, deadline)) })
 		}
 	case PairingEmoji:
-		if s.pairing != nil && s.pairing.epoch == ev.Epoch && ev.Emoji != "" {
+		if ev.Emoji != "" {
 			emoji := ev.Emoji
-			e.note(func(n Notifier) { n.PairingEmoji(emoji) })
+			e.issued(ev.Epoch, func(n Notifier, deadline time.Time) { n.PairingEmoji(emoji, deadline) })
 		}
 	case PairingFailed:
 		reason := ev.Reason
-		if reason == "" {
-			reason = RejectFailed
+		if !reason.valid() {
+			reason = RejectEngineError
 		}
 		e.endPairing(ev.Epoch, reason)
+	}
+}
+
+func (e *Engine) issued(epoch uint64, fn func(Notifier, time.Time)) {
+	p := e.sv.pairing
+	if p == nil || p.epoch != epoch {
+		return
+	}
+	deadline := p.deadline
+	e.note(func(n Notifier) { fn(n, deadline) })
+}
+
+func (e *Engine) cancelPairing() {
+	s := &e.sv
+	if s.pairing == nil {
+		return
+	}
+	e.endPairing(s.pairing.epoch, RejectCancelled)
+	if !s.stopped && !e.clientPaired() && s.state == StateDisconnected && s.reason == ReasonLoggedOut && !s.loggingOut {
+		e.setState(StateUnpaired, ReasonNone)
 	}
 }
 
@@ -526,18 +628,6 @@ func (e *Engine) pairable() error {
 	if s.pairing != nil {
 		return ErrPairingInProgress
 	}
-	now := e.clock.Now()
-	recent := s.pairAttempts[:0]
-	for _, t := range s.pairAttempts {
-		if now.Sub(t) < PairWindow {
-			recent = append(recent, t)
-		}
-	}
-	s.pairAttempts = recent
-	if len(s.pairAttempts) >= PairAttempts {
-		return ErrPairRateLimited
-	}
-	s.pairAttempts = append(s.pairAttempts, now)
 	return nil
 }
 
@@ -549,7 +639,7 @@ func (e *Engine) beginPairing() (context.Context, uint64, error) {
 	s.epoch++
 	epoch := s.epoch
 	ctx, cancel := context.WithCancel(s.base)
-	p := &pairingAttempt{epoch: epoch, cancel: cancel}
+	p := &pairingAttempt{epoch: epoch, deadline: e.clock.Now().Add(PairTimeout), cancel: cancel}
 	p.stopTimer = e.after(PairTimeout, func() { e.endPairing(epoch, RejectTimeout) })
 	s.pairing = p
 	e.log.Info("pairing started", slog.String("event", "pairing_started"))
@@ -565,6 +655,7 @@ func (e *Engine) endPairing(epoch uint64, reason RejectReason) {
 	p.stopTimer()
 	p.cancel()
 	s.pairing = nil
+	s.ended, s.endedReason = epoch, reason
 	if s.stopped {
 		return
 	}
@@ -577,7 +668,12 @@ func (e *Engine) paired0(ev Paired) {
 	p := s.pairing
 	if p == nil || p.epoch != ev.Epoch {
 		if !s.stopped && !s.loggingOut && s.owner == ownerNone && e.clientPaired() && (s.state == StateUnpaired || s.reason == ReasonLoggedOut) {
-			e.note(func(n Notifier) { n.PairingRejected(RejectSuperseded) })
+			reason := RejectTimeout
+			if s.ended == ev.Epoch {
+				reason = s.endedReason
+			}
+			e.log.Warn("a pairing completed after it ended", slog.String("event", "pair_superseded"), slog.String("reason", string(reason)))
+			e.note(func(n Notifier) { n.PairingRejected(reason) })
 			e.setState(StateDisconnected, ReasonOwnerMismatch)
 			s.owner = ownerFailed
 			e.startLogout()
