@@ -111,16 +111,26 @@ func (m *fakeMetrics) assert(t testing.TB, refused, dropped map[string]int) {
 }
 
 type memStore struct {
-	mu   sync.Mutex
-	last map[string]string
-	err  error
+	mu      sync.Mutex
+	last    map[string]string
+	err     error
+	swapErr error
+}
+
+func (s *memStore) Last(_ context.Context, p string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return "", s.err
+	}
+	return s.last[p], nil
 }
 
 func (s *memStore) Swap(_ context.Context, p, c string) (string, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.err != nil {
-		return "", false, s.err
+	if s.swapErr != nil {
+		return "", false, s.swapErr
 	}
 	prev := s.last[p]
 	if prev == c {
@@ -337,6 +347,31 @@ func TestLinkStoreFailureRefuses(t *testing.T) {
 	}
 	if r.appender.calls != 0 {
 		t.Fatal("row written despite a store failure")
+	}
+	r.metrics.assert(t, map[string]int{inbox.ReasonStoreError: 1}, map[string]int{})
+}
+
+func TestLinkSwapFailureRefusesAndRepeatsLink(t *testing.T) {
+	r := newRig(t, time.Second)
+	r.w.Handle(direct(t, "sms-1"))
+	r.store.swapErr = errors.New("db down")
+	if r.w.Handle(direct(t, "rcs-2")) {
+		t.Fatal("accepted despite a failed swap")
+	}
+	r.store.swapErr = nil
+	if !r.w.Handle(direct(t, "rcs-2")) {
+		t.Fatal("redelivery refused")
+	}
+	if !r.w.Handle(direct(t, "rcs-2")) {
+		t.Fatal("refused")
+	}
+	assertIDs(t, r.appender,
+		"contact:gm:+15550100001",
+		"link:gm:sms-1>gm:rcs-2", "contact:gm:+15550100001",
+		"contact:gm:+15550100001",
+	)
+	if r.store.last["gm:+15550100001"] != "rcs-2" {
+		t.Fatal("redelivery did not record the new conversation")
 	}
 	r.metrics.assert(t, map[string]int{inbox.ReasonStoreError: 1}, map[string]int{})
 }

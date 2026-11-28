@@ -15,20 +15,31 @@ import (
 )
 
 type memStore struct {
-	mu    sync.Mutex
-	last  map[string]string
-	calls int
-	err   error
+	mu      sync.Mutex
+	last    map[string]string
+	calls   int
+	lastErr error
+	swapErr error
 }
 
 func newMemStore() *memStore { return &memStore{last: map[string]string{}} }
+
+func (s *memStore) Last(_ context.Context, participant string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls++
+	if s.lastErr != nil {
+		return "", s.lastErr
+	}
+	return s.last[participant], nil
+}
 
 func (s *memStore) Swap(_ context.Context, participant, conversation string) (string, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls++
-	if s.err != nil {
-		return "", false, s.err
+	if s.swapErr != nil {
+		return "", false, s.swapErr
 	}
 	prev := s.last[participant]
 	if prev == conversation {
@@ -42,6 +53,12 @@ func (s *memStore) set(participant, conversation string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.last[participant] = conversation
+}
+
+func (s *memStore) get(participant string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.last[participant]
 }
 
 func (s *memStore) callCount() int {
@@ -77,15 +94,17 @@ func direct(t testing.TB, conv, other string) engine.Conversation {
 
 func observe(t *testing.T, d *links.Detector, c engine.Conversation) *runnerv1.IdentityLink {
 	t.Helper()
-	l, err := d.Observe(context.Background(), c)
+	ch, err := d.Observe(context.Background(), c)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if l == nil {
+	if err := d.Commit(context.Background(), ch); err != nil {
+		t.Fatal(err)
+	}
+	if ch == nil {
 		return nil
 	}
-	d.Commit(l)
-	return l.Identity
+	return ch.Identity
 }
 
 func want(from, to string) *runnerv1.IdentityLink {
@@ -112,8 +131,8 @@ func TestLinkOncePerChange(t *testing.T) {
 			t.Fatalf("step %d: got %v, want %v", i, got, s.want)
 		}
 	}
-	if store.last["gm:+15550100001"] != "sms-1" {
-		t.Fatalf("store holds %q", store.last["gm:+15550100001"])
+	if got := store.get("gm:+15550100001"); got != "sms-1" {
+		t.Fatalf("store holds %q", got)
 	}
 }
 
@@ -133,6 +152,44 @@ func TestLinkAcrossRestart(t *testing.T) {
 	}
 }
 
+func TestObserveDoesNotPersist(t *testing.T) {
+	store := newMemStore()
+	observe(t, links.New(store), direct(t, "sms-1", "+15550100001"))
+	ch, err := links.New(store).Observe(context.Background(), direct(t, "rcs-2", "+15550100001"))
+	if err != nil || ch == nil || !proto.Equal(ch.Identity, want("gm:sms-1", "gm:rcs-2")) {
+		t.Fatalf("got %v, %v", ch, err)
+	}
+	if got := store.get("gm:+15550100001"); got != "sms-1" {
+		t.Fatalf("observe persisted %q before the link was written", got)
+	}
+	again, err := links.New(store).Observe(context.Background(), direct(t, "rcs-2", "+15550100001"))
+	if err != nil || again == nil || !proto.Equal(again.Identity, want("gm:sms-1", "gm:rcs-2")) {
+		t.Fatalf("link lost after a crash before commit: %v, %v", again, err)
+	}
+}
+
+func TestSwapFailureKeepsLink(t *testing.T) {
+	store := newMemStore()
+	d := links.New(store)
+	observe(t, d, direct(t, "sms-1", "+15550100001"))
+	ch, err := d.Observe(context.Background(), direct(t, "rcs-2", "+15550100001"))
+	if err != nil || ch == nil {
+		t.Fatalf("got %v, %v", ch, err)
+	}
+	boom := errors.New("db down")
+	store.swapErr = boom
+	if err := d.Commit(context.Background(), ch); !errors.Is(err, boom) {
+		t.Fatalf("commit error %v", err)
+	}
+	store.swapErr = nil
+	if got := observe(t, d, direct(t, "rcs-2", "+15550100001")); !proto.Equal(got, want("gm:sms-1", "gm:rcs-2")) {
+		t.Fatalf("link lost after a failed swap: %v", got)
+	}
+	if got := observe(t, d, direct(t, "rcs-2", "+15550100001")); got != nil {
+		t.Fatalf("link repeated after commit: %v", got)
+	}
+}
+
 func TestContactsAreIndependent(t *testing.T) {
 	d := links.New(newMemStore())
 	observe(t, d, direct(t, "a-1", "+15550100001"))
@@ -145,7 +202,7 @@ func TestContactsAreIndependent(t *testing.T) {
 	}
 }
 
-func TestNoLinkWithoutSwap(t *testing.T) {
+func TestNoLinkWithoutPhone(t *testing.T) {
 	me := engine.Participant{ID: participant(t, "+15550100009"), Self: true}
 	alice := engine.Participant{ID: participant(t, "+15550100001")}
 	tests := []struct {
@@ -192,93 +249,43 @@ func TestGroupWithSameMemberNeverLinks(t *testing.T) {
 func TestStoreFailureIsReturned(t *testing.T) {
 	store := newMemStore()
 	boom := errors.New("db down")
-	store.err = boom
-	l, err := links.New(store).Observe(context.Background(), direct(t, "sms-1", "+15550100001"))
-	if !errors.Is(err, boom) || l != nil {
-		t.Fatalf("got %v, %v", l, err)
+	store.lastErr = boom
+	ch, err := links.New(store).Observe(context.Background(), direct(t, "sms-1", "+15550100001"))
+	if !errors.Is(err, boom) || ch != nil {
+		t.Fatalf("got %v, %v", ch, err)
 	}
 }
 
-func TestUncommittedLinkIsRepeated(t *testing.T) {
+func TestFirstSightingIsRemembered(t *testing.T) {
 	store := newMemStore()
 	d := links.New(store)
-	observe(t, d, direct(t, "sms-1", "+15550100001"))
-	first, err := d.Observe(context.Background(), direct(t, "rcs-2", "+15550100001"))
-	if err != nil || first == nil {
-		t.Fatalf("got %v, %v", first, err)
+	ch, err := d.Observe(context.Background(), direct(t, "a", "+15550100001"))
+	if err != nil || ch == nil || ch.Identity != nil {
+		t.Fatalf("first sighting got %v, %v", ch, err)
 	}
-	again, err := d.Observe(context.Background(), direct(t, "rcs-2", "+15550100001"))
-	if err != nil || again != first {
-		t.Fatalf("redelivery got %v, %v; want the pending link", again, err)
+	if err := d.Commit(context.Background(), ch); err != nil {
+		t.Fatal(err)
 	}
-	d.Commit(again)
-	if d.Pending() != 0 {
-		t.Fatal("commit left the link pending")
+	if got := store.get("gm:+15550100001"); got != "a" {
+		t.Fatalf("store holds %q", got)
 	}
-	if got := observe(t, d, direct(t, "rcs-2", "+15550100001")); got != nil {
-		t.Fatalf("committed link repeated: %v", got)
+	if ch, _ := d.Observe(context.Background(), direct(t, "a", "+15550100001")); ch != nil {
+		t.Fatalf("unchanged conversation yields %v", ch)
 	}
 }
 
-func TestStalePendingLinkIsReplaced(t *testing.T) {
-	store := newMemStore()
-	d := links.New(store)
-	observe(t, d, direct(t, "a", "+15550100001"))
-	stale, _ := d.Observe(context.Background(), direct(t, "b", "+15550100001"))
-	next, _ := d.Observe(context.Background(), direct(t, "c", "+15550100001"))
-	if !proto.Equal(next.Identity, want("gm:b", "gm:c")) {
-		t.Fatal(next.Identity)
-	}
-	d.Commit(stale)
-	if d.Pending() != 1 {
-		t.Fatal("committing a stale link removed the current one")
-	}
-	if got, _ := d.Observe(context.Background(), direct(t, "b", "+15550100001")); !proto.Equal(got.Identity, want("gm:c", "gm:b")) {
-		t.Fatal(got.Identity)
-	}
-	if got, _ := d.Observe(context.Background(), direct(t, "b", "+15550100001")); got == nil || got.Identity.GetToId() != "gm:b" {
-		t.Fatal("pending link for the current conversation not repeated")
-	}
-}
-
-func TestFirstSightingClearsPending(t *testing.T) {
-	store := newMemStore()
-	d := links.New(store)
-	observe(t, d, direct(t, "a", "+15550100001"))
-	if l, _ := d.Observe(context.Background(), direct(t, "b", "+15550100001")); l == nil {
-		t.Fatal("no link")
-	}
-	store.set("gm:+15550100001", "")
-	if l, _ := d.Observe(context.Background(), direct(t, "b", "+15550100001")); l != nil {
-		t.Fatal("link after the store forgot the contact")
-	}
-	if d.Pending() != 0 {
-		t.Fatal("pending link kept after a first sighting")
-	}
-}
-
-func TestCorruptPreviousIsIgnored(t *testing.T) {
+func TestCorruptPreviousIsReplacedWithoutLink(t *testing.T) {
 	store := newMemStore()
 	store.set("gm:+15550100001", "bad id with spaces")
 	d := links.New(store)
 	if got := observe(t, d, direct(t, "b", "+15550100001")); got != nil {
 		t.Fatal(got)
 	}
-	d.Commit(nil)
-}
-
-func TestPendingIsBounded(t *testing.T) {
-	store := newMemStore()
-	d := links.New(store)
-	for i := range links.MaxPending + 50 {
-		number := fmt.Sprintf("+1555%07d", i)
-		store.set("gm:"+number, "old")
-		if l, err := d.Observe(context.Background(), direct(t, "new", number)); err != nil || l == nil {
-			t.Fatalf("%d: %v, %v", i, l, err)
-		}
+	if got := store.get("gm:+15550100001"); got != "b" {
+		t.Fatalf("store holds %q", got)
 	}
-	if d.Pending() != links.MaxPending {
-		t.Fatalf("pending %d", d.Pending())
+	if err := d.Commit(context.Background(), nil); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -288,19 +295,21 @@ func TestConcurrentObserve(t *testing.T) {
 	var wg sync.WaitGroup
 	for g := range 8 {
 		wg.Go(func() {
+			number := fmt.Sprintf("+1555%07d", g)
 			for i := range 200 {
-				number := fmt.Sprintf("+1555%07d", g)
-				l, err := d.Observe(context.Background(), direct(t, fmt.Sprintf("c-%d", i%3), number))
+				ch, err := d.Observe(context.Background(), direct(t, fmt.Sprintf("c-%d", i%3), number))
+				if err == nil {
+					err = d.Commit(context.Background(), ch)
+				}
 				if err != nil {
 					t.Error(err)
 					return
 				}
-				d.Commit(l)
+			}
+			if got := store.get("gm:" + number); got != "c-1" {
+				t.Errorf("%s holds %q", number, got)
 			}
 		})
 	}
 	wg.Wait()
-	if d.Pending() != 0 {
-		t.Fatalf("pending %d", d.Pending())
-	}
 }

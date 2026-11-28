@@ -108,14 +108,14 @@ func (w *Writer) write(ctx context.Context, ev engine.Event) bool {
 		w.metrics.Dropped(ReasonInvalid)
 		return true
 	}
-	var link *links.Link
+	var change *links.Change
 	if conv, ok := ev.(engine.Conversation); ok {
-		if link, err = w.links.Observe(ctx, conv); err != nil {
+		if change, err = w.links.Observe(ctx, conv); err != nil {
 			w.metrics.Refused(ReasonStoreError)
 			return false
 		}
-		if link != nil {
-			envs = append([]*runnerv1.InboxEnvelope{{V: envelope.Version, Event: &runnerv1.InboxEnvelope_Identity{Identity: link.Identity}}}, envs...)
+		if change != nil && change.Identity != nil {
+			envs = append([]*runnerv1.InboxEnvelope{{V: envelope.Version, Event: &runnerv1.InboxEnvelope_Identity{Identity: change.Identity}}}, envs...)
 		}
 	}
 	sums := make([]digest, 0, len(envs))
@@ -153,10 +153,13 @@ func (w *Writer) write(ctx context.Context, ev engine.Event) bool {
 		}
 		w.remember(p.sum)
 	}
+	if err := w.links.Commit(ctx, change); err != nil {
+		w.metrics.Refused(ReasonStoreError)
+		return false
+	}
 	for _, sum := range sums {
 		w.forget(sum)
 	}
-	w.links.Commit(link)
 	return true
 }
 
