@@ -20,6 +20,8 @@ make check        # build, vet, test and lint
 make proto-check  # fails when internal/gen is stale
 make image        # builds comms-broker/gm-runner:<version> and :latest
 make memory       # the memory proof, verbose
+make conformance  # the shared conformance suite against the binary (needs Docker)
+make conformance-image  # the same suite against the image make image builds
 ```
 
 The image is built from the repository root. It is `gcr.io/distroless/static-debian13:nonroot`, runs as user 65532, exposes 7443 (gRPC) and 9090 (HTTP), carries `LICENSE` and `NOTICE` under `/licenses` and checks its health with `gm-runner healthcheck`, which asks `/healthz` on `CB_HEALTH_ADDR`.
@@ -131,3 +133,22 @@ make proto-check
 ```
 
 The script replaces `proto/` and regenerates `internal/gen`.
+
+## Conformance suite
+
+`conformance/suite` and `conformance/awstest` are a mirror of the runner conformance suite that comms.broker keeps next to its WhatsApp runner (`runners/wa/conformance`). It is contract-level test code under Apache-2.0, the only code besides `proto/` that is copied from that repository, and it is not linked into the binary. The suite drives a runner from outside, through gRPC, PostgreSQL 16 (in a container, with the schema of `proto/sql/runner_fixture.sql`), a local stand-in for EventBridge, KMS and S3, its logs and its memory, and checks the contract every runner shares. `conformance/profile_gm_test.go` says what is particular to Google Messages: the channel, QR pairing, the capabilities (no history, phone unreachable) and a fake script with the expected inbox rows for every scenario.
+
+```sh
+make conformance                 # builds the binary once, then runs every case
+make conformance-image           # builds the image, then runs every case against it
+CB_CONFORMANCE_BIN=bin/gm-runner make conformance   # an existing binary
+```
+
+The profile carries the build tag `conformance`, so `go test ./...` does not run the suite; it does run `TestMirrorMatchesItsManifest`, which fails when a mirrored file differs from `conformance/MIRROR`. The mirror is not edited here. A change the suite needs for Google Messages goes to comms.broker first; then take the new version:
+
+```sh
+hack/sync-conformance.sh /path/to/comms.broker
+go test ./conformance/
+```
+
+The script copies both directories, rewrites the import path `github.com/comms-broker/comms.broker/runners/wa/` to `github.com/comms-broker/gm-runner/` and nothing else, and writes `conformance/MIRROR` with the source commit and the SHA-256 of every file. It refuses to run over a mirror with local changes and from a source with uncommitted changes in those directories, and it never touches the profile.

@@ -82,6 +82,20 @@ Licensed under Apache-2.0 (its LICENSE also carries the BSD-3-Clause notice of c
   go.opentelemetry.io/otel/trace v1.47.0
 
 
+Conformance suite mirrored from comms.broker
+--------------------------------------------
+
+conformance/suite and conformance/awstest are a mirror of
+runners/wa/conformance/suite and runners/wa/conformance/awstest of the
+comms.broker repository, licensed under the Apache License 2.0 (every file
+carries its SPDX line). They are test code and are not linked into the
+gm-runner binary. hack/sync-conformance.sh copies them unchanged except for
+the import path github.com/comms-broker/comms.broker/runners/wa/, which
+becomes github.com/comms-broker/gm-runner/; conformance/MIRROR records the
+source commit and the SHA-256 of every file. conformance/profile_gm_test.go
+and conformance/mirror_test.go were written for gm-runner.
+
+
 Files carried from WaWarden
 ---------------------------
 
