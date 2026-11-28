@@ -861,3 +861,32 @@ func TestRacesBetweenCallsAndEvents(t *testing.T) {
 		return h.e.Status().State == engine.StateConnected
 	}, "the engine to settle connected")
 }
+
+func TestStartRacingStop(t *testing.T) {
+	for range 200 {
+		c := newMock(false)
+		e, err := engine.New(engine.Options{Client: c, Owner: owner})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		var startErr error
+		wg.Add(2)
+		go func() { defer wg.Done(); startErr = e.Start(context.Background(), 0) }()
+		go func() { defer wg.Done(); e.Stop() }()
+		wg.Wait()
+		st := e.Status()
+		if st.State != engine.StateDisconnected {
+			t.Fatalf("status after a racing Start and Stop = %+v, Start = %v", st, startErr)
+		}
+		if startErr != nil && !errors.Is(startErr, engine.ErrStopped) {
+			t.Fatalf("Start = %v, want nil or ErrStopped", startErr)
+		}
+		c.mu.Lock()
+		h := c.handler
+		c.mu.Unlock()
+		if h != nil {
+			t.Fatal("the client handler stayed registered after Stop")
+		}
+	}
+}

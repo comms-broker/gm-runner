@@ -85,14 +85,17 @@ func (e *Engine) after(d time.Duration, fn func()) func() {
 	}
 }
 
-func (e *Engine) begin(base context.Context, stopBase context.CancelFunc, unsub func(), recentStarts int) {
+func (e *Engine) begin(base context.Context, stopBase context.CancelFunc, unsub func(), recentStarts int) bool {
 	s := &e.sv
+	if s.stopped {
+		return false
+	}
 	s.base, s.stopBase, s.unsub = base, stopBase, unsub
-	paired := e.client.Paired()
+	paired := e.clientPaired()
 	if paired {
-		if numbers := e.client.Numbers(); len(numbers) > 0 && !slices.Contains(numbers, e.owner) {
+		if numbers := e.clientNumbers(); len(numbers) > 0 && !slices.Contains(numbers, e.owner) {
 			e.rejectOwner(RejectOwnerMismatch)
-			return
+			return true
 		}
 	}
 	switch {
@@ -104,6 +107,7 @@ func (e *Engine) begin(base context.Context, stopBase context.CancelFunc, unsub 
 	default:
 		e.dial()
 	}
+	return true
 }
 
 func (e *Engine) shutdown() {

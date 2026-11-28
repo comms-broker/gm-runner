@@ -150,7 +150,8 @@ func (e *Engine) Start(ctx context.Context, recentStarts int) error {
 	}
 	cancel := e.client.OnEvent(e.onClientEvent)
 	base, stopBase := context.WithCancel(context.WithoutCancel(ctx))
-	if !e.call(func() { e.begin(base, stopBase, cancel, recentStarts) }) {
+	began := false
+	if !e.call(func() { began = e.begin(base, stopBase, cancel, recentStarts) }) || !began {
 		cancel()
 		stopBase()
 		return ErrStopped
