@@ -189,6 +189,37 @@ func TestSchemaFacts(t *testing.T) {
 	}
 }
 
+func TestServerHasRoomForParallelTests(t *testing.T) {
+	t.Parallel()
+	a := NewAccount(t)
+	ctx := context.Background()
+	const conns = 150
+	errs := make(chan error, conns)
+	opened := make(chan *pgx.Conn, conns)
+	for range conns {
+		go func() {
+			c, err := pgx.Connect(ctx, a.SuperuserDSN)
+			if err == nil {
+				opened <- c
+			}
+			errs <- err
+		}()
+	}
+	var failed error
+	for range conns {
+		if err := <-errs; err != nil && failed == nil {
+			failed = err
+		}
+	}
+	close(opened)
+	for c := range opened {
+		_ = c.Close(ctx)
+	}
+	if failed != nil {
+		t.Fatalf("%d concurrent connections: %v", conns, failed)
+	}
+}
+
 func TestParseGoose(t *testing.T) {
 	m, err := parseGoose("x.sql", `-- +goose Up
 -- comment only

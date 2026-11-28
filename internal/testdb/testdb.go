@@ -30,6 +30,7 @@ const (
 	startTimeout     = 3 * time.Minute
 	operationTimeout = time.Minute
 	wrappedKeySize   = 184
+	maxConnections   = "1000"
 )
 
 type SeedFunc func(ctx context.Context, superuser *pgx.Conn, tenantID, accountID string) error
@@ -102,6 +103,7 @@ func start() (*cluster, error) {
 		postgres.WithUsername("postgres"),
 		postgres.WithPassword(pw),
 		postgres.BasicWaitStrategies(),
+		testcontainers.WithCmdArgs("-c", "max_connections="+maxConnections),
 	)
 	if err != nil {
 		if c != nil {
