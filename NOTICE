@@ -28,7 +28,7 @@ The following files originate from WaWarden (github.com/dortort/wawarden,
 commit 5f7c4af), licensed under the GNU General Public License version 3 or
 later, which permits combining them into this AGPL-3.0 work. Every carried
 file was modified for this repository: import paths now point at
-github.com/comms-broker/gm-runner and metric names use the commsbroker_ prefix;
+github.com/comms-broker/gm-runner and metric names use the commsbroker_runner_ prefix;
 further changes are listed per file.
 
   internal/safego/safego.go

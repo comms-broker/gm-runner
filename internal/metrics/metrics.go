@@ -16,7 +16,7 @@ import (
 const ContentType = "text/plain; version=0.0.4; charset=utf-8"
 
 var (
-	metricName   = regexp.MustCompile(`^commsbroker_[a-zA-Z0-9_:]+$`)
+	metricName   = regexp.MustCompile(`^commsbroker_runner_[a-zA-Z0-9_:]+$`)
 	labelName    = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 	helpEscaper  = strings.NewReplacer(`\`, `\\`, "\n", `\n`)
 	valueEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
@@ -126,8 +126,11 @@ func (r *Registry) register(name, help, kind string, labels []string, newSample 
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, ok := r.families[name]; ok {
-		panic(fmt.Sprintf("metrics: %s is already registered", name))
+	if f, ok := r.families[name]; ok {
+		if f.kind != kind || !slices.Equal(f.labels, labels) {
+			panic(fmt.Sprintf("metrics: %s is already registered differently", name))
+		}
+		return f
 	}
 	f := &family{
 		name:      name,

@@ -25,7 +25,7 @@ func Install(logger *slog.Logger, reg *metrics.Registry) {
 	}
 	installed.Store(&reporter{
 		logger: logger,
-		panics: reg.CounterVec("commsbroker_panics_total", "Panics recovered, by goroutine or handler name.", "name"),
+		panics: reg.CounterVec("commsbroker_runner_panics_total", "Panics recovered, by goroutine or handler name.", "name"),
 	})
 }
 

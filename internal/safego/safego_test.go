@@ -67,7 +67,7 @@ func checkReport(t *testing.T, reg *metrics.Registry, line []byte, name, wantTyp
 	if strings.Contains(b.String(), canary) {
 		t.Fatalf("metrics leak the panic value:\n%s", b.String())
 	}
-	if want := fmt.Sprintf("commsbroker_panics_total{name=%q} 1\n", name); !strings.Contains(b.String(), want) {
+	if want := fmt.Sprintf("commsbroker_runner_panics_total{name=%q} 1\n", name); !strings.Contains(b.String(), want) {
 		t.Fatalf("metrics lack %q:\n%s", want, b.String())
 	}
 }
@@ -157,7 +157,7 @@ func checkNotReported(t *testing.T, reg *metrics.Registry, lines lineWriter) {
 	if err := reg.WriteText(&b); err != nil {
 		t.Fatalf("WriteText: %v", err)
 	}
-	if strings.Contains(b.String(), "commsbroker_panics_total") {
+	if strings.Contains(b.String(), "commsbroker_runner_panics_total") {
 		t.Fatalf("http.ErrAbortHandler was counted as a panic:\n%s", b.String())
 	}
 }
