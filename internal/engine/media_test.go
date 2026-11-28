@@ -22,7 +22,7 @@ func TestMediaRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if b[0] != 1 || len(b) > 64+len("AbC-123_xyz")+len("image/jpeg") {
+	if b[0] != 2 || len(b) > 72+len("AbC-123_xyz")+len("image/jpeg") {
 		t.Fatalf("encoding is not compact or not versioned: %d bytes, version %d", len(b), b[0])
 	}
 	back, err := engine.ParseMedia(b)
@@ -84,6 +84,24 @@ func TestMediaValidation(t *testing.T) {
 	}
 }
 
+func TestMediaRefusesEveryCorruptedByte(t *testing.T) {
+	m, _ := engine.NewMedia("media-1", testKey, "image/png", 77, engine.MediaImage)
+	enc, _ := m.MarshalBinary()
+	for i := range enc {
+		for _, flip := range []byte{0x01, 0x80} {
+			bad := bytes.Clone(enc)
+			bad[i] ^= flip
+			if got, err := engine.ParseMedia(bad); err == nil {
+				t.Fatalf("byte %d of %d flipped with %#x still parses as %v", i, len(enc), flip, got)
+			}
+		}
+	}
+	legacy := append([]byte{1}, enc[1:len(enc)-8]...)
+	if _, err := engine.ParseMedia(legacy); err == nil {
+		t.Fatal("a version 1 descriptor without its check was accepted")
+	}
+}
+
 func TestMediaNeverRevealsKeyOrID(t *testing.T) {
 	m, _ := engine.NewMedia("secret-media-id", testKey, "image/png", 9, engine.MediaImage)
 	var logged bytes.Buffer
@@ -118,8 +136,8 @@ func FuzzParseMedia(f *testing.F) {
 	enc, _ := good.MarshalBinary()
 	f.Add(enc)
 	f.Add([]byte{})
-	f.Add([]byte{1, 4, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01})
-	f.Add(append([]byte{1, 1, 0x80, 0x00}, enc[3:]...))
+	f.Add([]byte{2, 4, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01})
+	f.Add(append([]byte{2, 1, 0x80, 0x00}, enc[3:]...))
 	f.Fuzz(func(t *testing.T, b []byte) {
 		m, err := engine.ParseMedia(b)
 		if err != nil {

@@ -195,6 +195,8 @@ func TestFetchMediaRequestChecks(t *testing.T) {
 	}{
 		"bad descriptor":   {func(r *runnerv1.FetchMediaRequest) { r.Descriptor_ = []byte{9, 9, 9} }, codes.InvalidArgument},
 		"no descriptor":    {func(r *runnerv1.FetchMediaRequest) { r.Descriptor_ = nil }, codes.InvalidArgument},
+		"corrupted key":    {func(r *runnerv1.FetchMediaRequest) { r.Descriptor_[len(r.Descriptor_)-9] ^= 0x01 }, codes.InvalidArgument},
+		"corrupted check":  {func(r *runnerv1.FetchMediaRequest) { r.Descriptor_[len(r.Descriptor_)-1] ^= 0x01 }, codes.InvalidArgument},
 		"other kind":       {func(r *runnerv1.FetchMediaRequest) { r.Kind = runnerv1.MediaKind_MEDIA_KIND_VIDEO }, codes.InvalidArgument},
 		"unspecified kind": {func(r *runnerv1.FetchMediaRequest) { r.Kind = runnerv1.MediaKind_MEDIA_KIND_UNSPECIFIED }, codes.InvalidArgument},
 		"other length":     {func(r *runnerv1.FetchMediaRequest) { r.DeclaredBytes = 99 }, codes.InvalidArgument},

@@ -2,6 +2,8 @@ package engine
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/binary"
 	"fmt"
 	"log/slog"
@@ -21,10 +23,11 @@ const (
 const (
 	MediaKeySize      = 32
 	MaxMediaSize      = int64(1) << 40
-	mediaVersion      = 1
+	mediaVersion      = 2
+	mediaCheckSize    = 8
 	maxMediaIDLen     = 1024
 	maxMediaMimeLen   = 127
-	maxMediaEncodeLen = 1 + 1 + binary.MaxVarintLen64 + 3*binary.MaxVarintLen16 + maxMediaMimeLen + maxMediaIDLen + MediaKeySize
+	maxMediaEncodeLen = 1 + 1 + binary.MaxVarintLen64 + 3*binary.MaxVarintLen16 + maxMediaMimeLen + maxMediaIDLen + MediaKeySize + mediaCheckSize
 )
 
 func (k MediaKind) String() string {
@@ -121,7 +124,12 @@ func (m Media) MarshalBinary() ([]byte, error) {
 	out = appendField(out, []byte(m.mime))
 	out = appendField(out, []byte(m.id))
 	out = appendField(out, m.key)
-	return out, nil
+	return append(out, mediaCheck(out)...), nil
+}
+
+func mediaCheck(b []byte) []byte {
+	sum := sha256.Sum256(b)
+	return sum[:mediaCheckSize]
 }
 
 func appendField(out, field []byte) []byte {
@@ -130,7 +138,11 @@ func appendField(out, field []byte) []byte {
 }
 
 func ParseMedia(b []byte) (Media, error) {
-	if len(b) < 2 || len(b) > maxMediaEncodeLen || b[0] != mediaVersion {
+	if len(b) < 2+mediaCheckSize || len(b) > maxMediaEncodeLen || b[0] != mediaVersion {
+		return Media{}, ErrInvalidMedia
+	}
+	b, check := b[:len(b)-mediaCheckSize], b[len(b)-mediaCheckSize:]
+	if subtle.ConstantTimeCompare(check, mediaCheck(b)) != 1 {
 		return Media{}, ErrInvalidMedia
 	}
 	m := Media{kind: MediaKind(b[1])}
