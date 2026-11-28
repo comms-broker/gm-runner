@@ -81,7 +81,19 @@ func TestLogout(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- h.e.Logout(context.Background()) }()
 		h.notes.WaitFor(t, enginetest.Note{Kind: "logout_failed", Attempt: 1})
-		h.wait(engine.StateDisconnected, engine.ReasonLoggedOut, true)
+		h.wait(engine.StateDisconnected, engine.ReasonLoggedOut, false)
+		if blob, _ := c.Session(); blob != nil {
+			t.Fatal("the session survived a logout whose remote unpair is still being retried")
+		}
+		if _, wipes, _ := c.counts(); wipes != 1 {
+			t.Fatalf("wipes before the remote unpair succeeded = %d, want 1", wipes)
+		}
+		if _, err := h.e.PairQR(context.Background()); !errors.Is(err, engine.ErrPairingNotAllowed) {
+			t.Fatalf("PairQR during the logout = %v", err)
+		}
+		if err := h.e.Connect(); err == nil {
+			t.Fatal("Connect during the logout succeeded")
+		}
 		if _, err := h.e.Send(context.Background(), engine.SendRequest{ID: engine.WireID("x"), Chat: chat(t, "1"), Text: "x"}); !errors.Is(err, engine.ErrNotConnected) {
 			t.Fatalf("Send during the logout = %v", err)
 		}

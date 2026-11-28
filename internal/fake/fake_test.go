@@ -369,6 +369,17 @@ func TestPairGoogle(t *testing.T) {
 	if err := c.Logout(context.Background()); err != nil || c.Paired() {
 		t.Fatalf("Logout = %v, paired %v", err, c.Paired())
 	}
+	if _, err := c.PairGoogle(context.Background(), 3, map[string]string{"SID": "x"}); err != nil {
+		t.Fatalf("PairGoogle after Logout = %v", err)
+	}
+	col.waitFor(t, func(ev engine.Event) bool { p, ok := ev.(engine.Paired); return ok && p.Epoch == 3 })
+	unpair := c.Detach()
+	if sess, _ := c.Session(); sess != nil || c.Paired() {
+		t.Fatal("Detach kept the session")
+	}
+	if err := unpair(context.Background()); err != nil {
+		t.Fatalf("unpair after Detach = %v", err)
+	}
 	seen := map[string]bool{}
 	for i := range 20 {
 		f, _ := newFake(t, fast(mustScript(t, `{"steps": []}`)), fake.Options{})

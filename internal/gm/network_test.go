@@ -222,3 +222,42 @@ func TestRefusedConversationIsFetchedOnTheNextConnection(t *testing.T) {
 		t.Fatalf("delivered %+v", got[0])
 	}
 }
+
+func TestDetachWipesAtOnceAndUnpairsLater(t *testing.T) {
+	for _, tt := range []struct {
+		code   int
+		failed bool
+	}{
+		{code: http.StatusOK},
+		{code: http.StatusUnauthorized},
+		{code: http.StatusBadRequest, failed: true},
+	} {
+		google := newFakeGoogle()
+		google.revokeHTTP = tt.code
+		c, _ := storedClient(t, google)
+		changed := 0
+		c.OnEvent(func(ev engine.Event) bool {
+			if ev == (engine.SessionChanged{}) {
+				changed++
+			}
+			return true
+		})
+		unpair := c.Detach()
+		if blob, _ := c.Session(); c.Paired() || blob != nil || changed != 1 {
+			t.Fatalf("HTTP %d: after Detach paired %v, session %d bytes, %d session changes", tt.code, c.Paired(), len(blob), changed)
+		}
+		for range 2 {
+			if err := unpair(context.Background()); (err != nil) != tt.failed {
+				t.Fatalf("HTTP %d: unpair = %v", tt.code, err)
+			}
+		}
+		if changed != 1 {
+			t.Fatalf("HTTP %d: %d session changes", tt.code, changed)
+		}
+	}
+	c, _ := storedClient(t, newFakeGoogle())
+	c.Wipe()
+	if err := c.Detach()(context.Background()); err != nil {
+		t.Fatalf("unpair without a session = %v", err)
+	}
+}

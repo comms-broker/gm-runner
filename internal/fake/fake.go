@@ -549,6 +549,11 @@ func (c *Client) Wipe() {
 	}
 }
 
+func (c *Client) Detach() func(context.Context) error {
+	c.Wipe()
+	return func(ctx context.Context) error { return ctx.Err() }
+}
+
 func (c *Client) Send(ctx context.Context, req engine.SendRequest) (engine.Sent, error) {
 	outcome, code, delay := OutcomeSent, "", 0
 	if s := c.script.Send; s != nil {

@@ -16,6 +16,7 @@ type Client interface {
 	PairGoogle(ctx context.Context, epoch uint64, cookies map[string]string) (string, error)
 	Logout(ctx context.Context) error
 	Wipe()
+	Detach() (unpair func(ctx context.Context) error)
 	OnEvent(handler func(Event) bool) (cancel func())
 	Send(ctx context.Context, req SendRequest) (Sent, error)
 	FetchMedia(ctx context.Context, m Media) (io.ReadCloser, error)

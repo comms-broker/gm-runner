@@ -11,6 +11,13 @@ Status: accepted
   number, logout and wipe; the caller then reads `Session()` and stores it, or deletes the
   stored row when it returns nil. libgm mutates `AuthData` from its own goroutines without
   a lock, so `Session()` should be called in reaction to `SessionChanged`, as the bridge does.
+- A user `Logout` is durable at once: the engine calls `Client.Detach`, which wipes the
+  session locally (so `SessionChanged` deletes the stored row) and returns a closure that
+  unpairs at Google with a copy of the credentials held only in memory; the engine retries
+  that closure with backoff. A restart before the remote unpair succeeds comes up `unpaired`
+  and leaves the browser listed on the phone until the user removes it there. The owner
+  check's own unpair still uses `Logout` and keeps the session until Google confirms,
+  because a restarted runner checks that session again and refuses its data.
 - The scripted fake's session is `{"v":1,"fake":true,"account":<E.164>,"numbers":[...]}`;
   a fake constructed with it comes up paired with the same account.
 - Chat ids are `gm:` + the Google Messages conversation id (printable ASCII, at most 128

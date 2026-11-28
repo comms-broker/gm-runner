@@ -417,10 +417,22 @@ func (e *Engine) rejectOwner(reason RejectReason) {
 	e.log.Warn("pairing rejected", slog.String("event", "pair_rejected"), slog.String("reason", string(reason)))
 	e.note(func(n Notifier) { n.PairingRejected(reason) })
 	e.setState(StateDisconnected, ReasonOwnerMismatch)
-	e.startLogout()
+	e.startLogout(e.client.Logout)
 }
 
-func (e *Engine) startLogout() {
+func (e *Engine) detach() func(context.Context) error {
+	var unpair func(context.Context) error
+	_ = safego.Call("engine.client", func() error {
+		unpair = e.client.Detach()
+		return nil
+	})
+	if unpair == nil {
+		return e.client.Logout
+	}
+	return unpair
+}
+
+func (e *Engine) startLogout(unpair func(context.Context) error) {
 	s := &e.sv
 	if s.loggingOut || s.stopped {
 		return
@@ -432,7 +444,7 @@ func (e *Engine) startLogout() {
 			err := safego.Call("engine.logout", func() error {
 				call, cancel := context.WithTimeout(ctx, LogoutTimeout)
 				defer cancel()
-				return e.client.Logout(call)
+				return unpair(call)
 			})
 			if err == nil {
 				e.post(e.logoutDone)
@@ -497,7 +509,7 @@ func (e *Engine) logout() (<-chan error, error) {
 		s.justPaired, s.budget = false, false
 		e.admit.close()
 		e.log.Info("logging out", slog.String("event", "logout_started"))
-		e.startLogout()
+		e.startLogout(e.detach())
 	}
 	e.setState(StateDisconnected, ReasonLoggedOut)
 	return done, nil
@@ -684,7 +696,7 @@ func (e *Engine) paired0(ev Paired) {
 			e.log.Warn("a pairing completed after it ended", slog.String("event", "pair_superseded"))
 			e.setState(StateDisconnected, ReasonLoggedOut)
 			s.owner = ownerFailed
-			e.startLogout()
+			e.startLogout(e.client.Logout)
 		}
 		return
 	}

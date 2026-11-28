@@ -565,18 +565,35 @@ func unpair(ctx context.Context, cli *libgm.Client, auth *libgm.AuthData) error 
 	return err
 }
 
-func (c *Client) Wipe() {
+func (c *Client) Wipe() { c.wipe() }
+
+func (c *Client) Detach() func(context.Context) error {
+	auth := c.wipe()
+	return func(ctx context.Context) error {
+		if auth == nil {
+			return nil
+		}
+		cli, _ := c.newLibgm(auth)
+		if err := unpair(ctx, cli, auth); err != nil && !credentialError(err) {
+			return err
+		}
+		return nil
+	}
+}
+
+func (c *Client) wipe() *libgm.AuthData {
 	c.Disconnect()
 	c.mu.Lock()
-	had := c.auth != nil
+	auth := c.auth
 	c.auth, c.numbers, c.dbSync = nil, nil, time.Time{}
 	c.seen.reset()
 	c.convs.reset()
 	c.stale.reset()
 	c.mu.Unlock()
-	if had {
+	if auth != nil {
 		c.emit(engine.SessionChanged{})
 	}
+	return auth
 }
 
 func (c *Client) liveClient() (*libgm.Client, bool) {

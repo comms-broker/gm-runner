@@ -145,6 +145,21 @@ func (m *mockClient) Logout(context.Context) error {
 	return nil
 }
 
+func (m *mockClient) Detach() func(context.Context) error {
+	m.Wipe()
+	return func(context.Context) error {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.logouts++
+		if len(m.logoutErrs) > 0 {
+			err := m.logoutErrs[0]
+			m.logoutErrs = m.logoutErrs[1:]
+			return err
+		}
+		return nil
+	}
+}
+
 func (m *mockClient) Wipe() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
