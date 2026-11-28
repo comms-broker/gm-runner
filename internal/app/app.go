@@ -605,10 +605,9 @@ func (r *runner) serve(ctx context.Context, c *cleanup, l *lease) error {
 			r.log.Debug("lease keeper ended", slog.String("event", "lease_keeper_ended"), slog.String("error", err.Error()))
 		}
 	})
-	if err := eng.Start(context.Background(), recent); err != nil {
+	if err := r.ref.attach(eng, recent); err != nil {
 		return fmt.Errorf("app: start the engine: %w", err)
 	}
-	r.ref.e.Store(eng)
 	r.log.Info("engine started", slog.String("event", "engine_started"), slog.Int("recent_starts", recent))
 	select {
 	case <-ctx.Done():

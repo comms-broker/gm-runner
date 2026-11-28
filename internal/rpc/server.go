@@ -27,6 +27,8 @@ const (
 	DefaultEmojiLifetime        = engine.PairTimeout
 	DefaultPairTimeout          = engine.PairTimeout + 30*time.Second
 	DefaultDrainGrace           = 10 * time.Second
+	MessageStarting             = "the runner is starting, retry shortly"
+	MessageNotRunning           = "the engine is not running"
 )
 
 type Options struct {

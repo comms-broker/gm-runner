@@ -66,8 +66,10 @@ func controlCode(err error) (codes.Code, string) {
 		return codes.FailedPrecondition, "the session was logged out"
 	case errors.Is(err, engine.ErrPairingInProgress), errors.Is(err, engine.ErrPairingNotAllowed):
 		return codes.FailedPrecondition, "not possible in the current state"
-	case errors.Is(err, engine.ErrStopped), errors.Is(err, engine.ErrNotStarted):
-		return codes.Unavailable, "the engine is not running"
+	case errors.Is(err, engine.ErrNotStarted):
+		return codes.Unavailable, MessageStarting
+	case errors.Is(err, engine.ErrStopped):
+		return codes.Unavailable, MessageNotRunning
 	case errors.Is(err, context.DeadlineExceeded):
 		return codes.DeadlineExceeded, "deadline exceeded"
 	case errors.Is(err, context.Canceled):

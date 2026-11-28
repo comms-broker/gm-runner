@@ -321,8 +321,10 @@ func (s *service) startFailed(stream grpc.ServerStreamingServer[runnerv1.PairRes
 		return s.refuse(stream, method, runnerv1.PairRejection_PAIR_REJECTION_IN_PROGRESS)
 	case errors.Is(err, engine.ErrPairingNotAllowed):
 		return status.Error(codes.FailedPrecondition, "pairing is allowed only while unpaired")
-	case errors.Is(err, engine.ErrStopped), errors.Is(err, engine.ErrNotStarted):
-		return status.Error(codes.Unavailable, "the engine is not running")
+	case errors.Is(err, engine.ErrNotStarted):
+		return status.Error(codes.Unavailable, MessageStarting)
+	case errors.Is(err, engine.ErrStopped):
+		return status.Error(codes.Unavailable, MessageNotRunning)
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		if ctxErr := stream.Context().Err(); ctxErr != nil {
 			s.opts.Engine.CancelPair()

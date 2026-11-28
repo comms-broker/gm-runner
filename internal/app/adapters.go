@@ -72,6 +72,12 @@ type engineRef struct {
 
 var _ rpc.Engine = (*engineRef)(nil)
 
+// attach serves RPCs from eng before Start publishes the start's engine.state event.
+func (r *engineRef) attach(eng *engine.Engine, recentStarts int) error {
+	r.e.Store(eng)
+	return eng.Start(context.Background(), recentStarts)
+}
+
 func (r *engineRef) Status() rpc.StatusView {
 	e := r.e.Load()
 	if e == nil {
@@ -140,7 +146,7 @@ func (r *engineRef) FetchMedia(ctx context.Context, m engine.Media, limits engin
 	if e := r.e.Load(); e != nil {
 		return e.FetchMedia(ctx, m, limits)
 	}
-	return nil, engine.ErrNotConnected
+	return nil, engine.ErrNotStarted
 }
 
 type busAdapter struct {

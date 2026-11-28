@@ -163,8 +163,10 @@ func (s *service) mediaError(ctx context.Context, err error) error {
 		return status.Error(codes.InvalidArgument, "the descriptor is invalid")
 	case errors.Is(err, engine.ErrMediaTooLarge):
 		return errMediaTooLarge
+	case errors.Is(err, engine.ErrNotStarted):
+		return status.Error(codes.Unavailable, MessageStarting)
 	case errors.Is(err, engine.ErrStopped):
-		return status.Error(codes.Unavailable, "the engine is not running")
+		return status.Error(codes.Unavailable, MessageNotRunning)
 	}
 	return status.Error(codes.Unavailable, "the attachment download failed, retry later")
 }
