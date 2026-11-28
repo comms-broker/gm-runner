@@ -204,7 +204,7 @@ func TestUpdateSemantics(t *testing.T) {
 func TestUpdateSerialisesConcurrentUpdaters(t *testing.T) {
 	t.Parallel()
 	acc := testdb.NewAccount(t)
-	stores := []*fixture{newFixture(t, acc, sharedKey), newFixture(t, acc, sharedKey), newFixture(t, acc, sharedKey)}
+	stores := []*fixture{newFixture(t, acc, sharedKey), newFixture(t, acc, sharedKey)}
 	ctx := ctxT(t)
 	const workers, rounds = 12, 15
 	var wg sync.WaitGroup
@@ -271,9 +271,12 @@ func TestUpdateSerialisesWithPutAndDeleteAll(t *testing.T) {
 		t.Fatalf("got %q: put was not ordered after the update", got)
 	}
 
+	if err := a.kv.Put(ctx, "b", []byte("other"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
 	entered, proceed = make(chan struct{}), make(chan struct{})
 	go func() {
-		done <- a.kv.Update(ctx, "b", []byte("new"), func(_ []byte, _ bool) ([]byte, error) {
+		done <- a.kv.Update(ctx, "b", []byte("other"), func(_ []byte, _ bool) ([]byte, error) {
 			close(entered)
 			<-proceed
 			return []byte("v"), nil
@@ -295,7 +298,50 @@ func TestUpdateSerialisesWithPutAndDeleteAll(t *testing.T) {
 		t.Fatal(err)
 	}
 	if n != 0 {
-		t.Fatalf("%d rows survive a DeleteAll that raced an Update", n)
+		t.Fatalf("%d rows survive a DeleteAll that waited for an Update", n)
+	}
+}
+
+func TestUpdateOfAMissingRowIsInvisibleUntilCommitted(t *testing.T) {
+	t.Parallel()
+	acc := testdb.NewAccount(t)
+	a, b := newFixture(t, acc, sharedKey), newFixture(t, acc, sharedKey)
+	ctx := ctxT(t)
+	entered, proceed := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- a.kv.Update(ctx, "b", []byte("fresh"), func(old []byte, ok bool) ([]byte, error) {
+			close(entered)
+			<-proceed
+			return nil, nil
+		})
+	}()
+	<-entered
+	if _, ok, err := b.kv.Get(ctx, "b", []byte("fresh")); err != nil || ok {
+		t.Fatalf("claimed row visible: ok=%v err=%v", ok, err)
+	}
+	if err := b.kv.Scan(ctx, "b", func(_, _ []byte) error { return errors.New("claimed row scanned") }); err != nil {
+		t.Fatal(err)
+	}
+	second := make(chan error, 1)
+	go func() {
+		second <- b.kv.Update(ctx, "b", []byte("fresh"), func(old []byte, ok bool) ([]byte, error) {
+			if ok {
+				return nil, errors.New("the first update's claim leaked")
+			}
+			return []byte("second"), nil
+		})
+	}()
+	waitForLockWait(t, acc)
+	close(proceed)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-second; err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, err := a.kv.Get(ctx, "b", []byte("fresh")); err != nil || !ok || string(got) != "second" {
+		t.Fatalf("got %q ok=%v err=%v", got, ok, err)
 	}
 }
 

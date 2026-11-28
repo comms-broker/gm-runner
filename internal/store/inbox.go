@@ -4,8 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
-	"sync"
+	"regexp"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -14,124 +13,49 @@ import (
 )
 
 const (
+	MaxInboxPayload = 1 << 20
+
 	insertInboxSQL  = "INSERT INTO inbox (tenant_id, account_id, payload) VALUES ($1, $2, $3)"
 	inboxBacklogSQL = "SELECT inbox_backlog($1)"
+	leaseSQL        = "SELECT cb_runner_lease($1)"
+	releaseSQL      = "SELECT cb_runner_release($1)"
 	backlogFullCode = "53400"
+	leaseHeldCode   = "55P03"
 )
 
 var (
-	ErrBacklogFull    = errors.New("store: inbox backlog is at its cap")
-	ErrInvalidPayload = errors.New("store: inbox payload is not a sealed value")
-)
+	ErrBacklogFull     = errors.New("store: inbox backlog is at its cap")
+	ErrInvalidPayload  = errors.New("store: inbox payload is not a sealed value")
+	ErrPayloadTooLarge = errors.New("store: inbox payload is over 1 MiB")
+	ErrLeaseHeld       = errors.New("store: another runner instance holds the lease")
+	ErrInvalidInstance = errors.New("store: a runner instance id is 16 to 64 lowercase hex digits")
 
-type inbox struct {
-	cfg  *pgx.ConnConfig
-	lock fifo
-	conn *pgx.Conn
-}
+	instancePattern = regexp.MustCompile(`^[0-9a-f]{16,64}$`)
+)
 
 func (s *Store) AppendInbox(ctx context.Context, sealed []byte) error {
 	if len(sealed) < seal.Overhead || sealed[0] != seal.Version {
 		return ErrInvalidPayload
 	}
+	if len(sealed) > MaxInboxPayload {
+		return ErrPayloadTooLarge
+	}
 	if s.closed.Load() {
 		return ErrClosed
 	}
-	if err := s.inbox.lock.lock(ctx); err != nil {
-		return fmt.Errorf("store: inbox: %w", err)
-	}
-	defer s.inbox.lock.unlock()
-	if s.closed.Load() {
-		return ErrClosed
-	}
-	for attempt := 0; ; attempt++ {
-		conn, dialed, err := s.inbox.connect(ctx)
-		if err != nil {
-			return fmt.Errorf("store: inbox connect: %w", err)
-		}
-		err = s.insertInbox(ctx, conn, sealed)
-		if err == nil {
-			return nil
-		}
-		if reusable(conn, err) {
-			return inboxError(err)
-		}
-		s.inbox.drop()
-		if dialed || attempt > 0 || ctx.Err() != nil {
-			return inboxError(err)
-		}
-	}
-}
-
-func (s *Store) insertInbox(ctx context.Context, conn *pgx.Conn, sealed []byte) error {
-	b := s.batch()
-	b.Queue(insertInboxSQL, s.tenantID, s.accountID, sealed)
-	return execAll(conn.SendBatch(ctx, b), 2)
-}
-
-func inboxError(err error) error {
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == backlogFullCode {
-		return ErrBacklogFull
-	}
-	return fmt.Errorf("store: inbox insert: %w", err)
-}
-
-func reusable(conn *pgx.Conn, err error) bool {
-	if conn.IsClosed() {
-		return false
-	}
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) {
-		return false
-	}
-	switch strings.ToUpper(pgErr.Severity) {
-	case "FATAL", "PANIC":
-		return false
-	}
-	return !strings.HasPrefix(pgErr.Code, "08") && !strings.HasPrefix(pgErr.Code, "57")
-}
-
-func (in *inbox) connect(ctx context.Context) (*pgx.Conn, bool, error) {
-	if in.conn != nil && !in.conn.IsClosed() {
-		return in.conn, false, nil
-	}
-	in.conn = nil
-	conn, err := pgx.ConnectConfig(ctx, in.cfg.Copy())
-	if err != nil {
-		return nil, true, err
-	}
-	in.conn = conn
-	return conn, true, nil
-}
-
-func (in *inbox) drop() {
-	if in.conn == nil {
-		return
-	}
-	ctx, cancel := cleanupContext(context.Background())
-	defer cancel()
-	_ = in.conn.Close(ctx)
-	in.conn = nil
+	err := s.inbox.do(ctx, s.closed.Load, func(conn *pgx.Conn) error {
+		b := s.batch()
+		b.Queue(insertInboxSQL, s.tenantID, s.accountID, sealed)
+		return execAll(conn.SendBatch(ctx, b), b.Len())
+	})
+	return wrap("inbox insert", err)
 }
 
 func (s *Store) InboxBacklog(ctx context.Context) (int64, error) {
-	if s.closed.Load() {
-		return 0, ErrClosed
-	}
-	b := s.batch()
-	b.Queue(inboxBacklogSQL, s.accountID)
-	br := s.pool.SendBatch(ctx, b)
-	defer func() { _ = br.Close() }()
-	if _, err := br.Exec(); err != nil {
-		return 0, fmt.Errorf("store: inbox backlog: %w", err)
-	}
 	var n *int64
-	if err := br.QueryRow().Scan(&n); err != nil {
-		return 0, fmt.Errorf("store: inbox backlog: %w", err)
-	}
-	if err := br.Close(); err != nil {
-		return 0, fmt.Errorf("store: inbox backlog: %w", err)
+	err := s.auxQueryRow(ctx, inboxBacklogSQL, s.accountID, &n)
+	if err != nil {
+		return 0, wrap("inbox backlog", err)
 	}
 	if n == nil {
 		return 0, nil
@@ -139,63 +63,55 @@ func (s *Store) InboxBacklog(ctx context.Context) (int64, error) {
 	return *n, nil
 }
 
-type fifo struct {
-	mu      sync.Mutex
-	held    bool
-	waiters []chan struct{}
+func (s *Store) Lease(ctx context.Context, instance string) (int64, error) {
+	if !instancePattern.MatchString(instance) {
+		return 0, ErrInvalidInstance
+	}
+	var epoch int64
+	err := s.auxQueryRow(ctx, leaseSQL, instance, &epoch)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == leaseHeldCode {
+		return 0, ErrLeaseHeld
+	}
+	if err != nil {
+		return 0, wrap("lease", err)
+	}
+	return epoch, nil
 }
 
-func (f *fifo) lock(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
+func (s *Store) Release(ctx context.Context, instance string) error {
+	if !instancePattern.MatchString(instance) {
+		return ErrInvalidInstance
+	}
+	var released bool
+	return wrap("release", s.auxQueryRow(ctx, releaseSQL, instance, &released))
+}
+
+func (s *Store) auxQueryRow(ctx context.Context, sql string, arg, dest any) error {
+	if s.closed.Load() {
+		return ErrClosed
+	}
+	return s.aux.do(ctx, s.closed.Load, func(conn *pgx.Conn) error {
+		b := s.batch()
+		b.Queue(sql, arg)
+		br := conn.SendBatch(ctx, b)
+		defer func() { _ = br.Close() }()
+		if _, err := br.Exec(); err != nil {
+			return err
+		}
+		if err := br.QueryRow().Scan(dest); err != nil {
+			return err
+		}
+		return br.Close()
+	})
+}
+
+func wrap(op string, err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, ErrBacklogFull), errors.Is(err, ErrClosed):
 		return err
 	}
-	f.mu.Lock()
-	if !f.held {
-		f.held = true
-		f.mu.Unlock()
-		return nil
-	}
-	ch := make(chan struct{})
-	f.waiters = append(f.waiters, ch)
-	f.mu.Unlock()
-	select {
-	case <-ch:
-		return nil
-	case <-ctx.Done():
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	select {
-	case <-ch:
-		f.handOff()
-	default:
-		for i, w := range f.waiters {
-			if w == ch {
-				f.waiters = append(f.waiters[:i], f.waiters[i+1:]...)
-				break
-			}
-		}
-	}
-	return ctx.Err()
-}
-
-func (f *fifo) lockUncancellable() {
-	_ = f.lock(context.Background())
-}
-
-func (f *fifo) unlock() {
-	f.mu.Lock()
-	f.handOff()
-	f.mu.Unlock()
-}
-
-func (f *fifo) handOff() {
-	if len(f.waiters) == 0 {
-		f.held = false
-		return
-	}
-	next := f.waiters[0]
-	f.waiters[0] = nil
-	f.waiters = f.waiters[1:]
-	close(next)
+	return fmt.Errorf("store: %s: %w", op, err)
 }

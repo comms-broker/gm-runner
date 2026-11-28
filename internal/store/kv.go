@@ -19,8 +19,8 @@ const (
 	MaxValueSize = 1 << 20
 
 	deviceStoreLabel = "device-store"
-	accountLockName  = "#account-lock"
 	plaintextVersion = 0x01
+	updateAttempts   = 4
 
 	kvGetSQL = "SELECT value FROM device_store WHERE tenant_id = $1 AND account_id = $2 AND bucket = $3 AND key = $4"
 	kvPutSQL = "INSERT INTO device_store (tenant_id, account_id, bucket, key, value, updated_at) VALUES ($1, $2, $3, $4, $5, now()) " +
@@ -28,8 +28,9 @@ const (
 	kvDeleteSQL    = "DELETE FROM device_store WHERE tenant_id = $1 AND account_id = $2 AND bucket = $3 AND key = $4"
 	kvScanSQL      = "SELECT key, value FROM device_store WHERE tenant_id = $1 AND account_id = $2 AND bucket = $3 ORDER BY key"
 	kvDeleteAllSQL = "DELETE FROM device_store WHERE tenant_id = $1 AND account_id = $2"
-	lockSharedSQL  = "SELECT pg_advisory_xact_lock_shared($1::bigint)"
-	lockSQL        = "SELECT pg_advisory_xact_lock($1::bigint)"
+	kvClaimSQL     = "INSERT INTO device_store (tenant_id, account_id, bucket, key, value, updated_at) VALUES ($1, $2, $3, $4, $5, now()) ON CONFLICT DO NOTHING"
+	kvLockSQL      = kvGetSQL + " FOR UPDATE"
+	kvRewriteSQL   = "UPDATE device_store SET value = $5, updated_at = now() WHERE tenant_id = $1 AND account_id = $2 AND bucket = $3 AND key = $4"
 )
 
 var (
@@ -38,25 +39,21 @@ var (
 	ErrNameTooLong    = errors.New("store: name too long")
 	ErrValueTooLarge  = errors.New("store: value too large")
 	ErrMismatch       = errors.New("store: sealed value does not belong to this row")
+	ErrContention     = errors.New("store: the row kept changing under the update")
 	errBadPlaintext   = fmt.Errorf("%w: malformed plaintext", ErrMismatch)
 	bucketNamePattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,64}$`)
 )
 
 type KV struct {
-	s           *Store
-	sealer      *seal.Sealer
-	accountLock int64
+	s      *Store
+	sealer *seal.Sealer
 }
 
 func (s *Store) DeviceStore(sealer *seal.Sealer) (*KV, error) {
 	if sealer == nil || sealer.Label() != deviceStoreLabel {
 		return nil, ErrWrongLabel
 	}
-	return &KV{s: s, sealer: sealer, accountLock: lockID(sealer.LookupKey(accountLockName, nil))}, nil
-}
-
-func lockID(hidden []byte) int64 {
-	return int64(binary.BigEndian.Uint64(hidden[:8])) //nolint:gosec // reinterpreting 64 hash bits as a lock id
+	return &KV{s: s, sealer: sealer}, nil
 }
 
 func checkName(bucket string, name []byte) error {
@@ -181,10 +178,8 @@ func (k *KV) Put(ctx context.Context, bucket string, name, value []byte) error {
 	}
 	hidden := k.sealer.LookupKey(bucket, name)
 	b := k.s.batch()
-	b.Queue(lockSharedSQL, k.accountLock)
-	b.Queue(lockSQL, lockID(hidden))
 	b.Queue(kvPutSQL, k.s.tenantID, k.s.accountID, bucket, hidden, sealed)
-	if err := execAll(k.s.pool.SendBatch(ctx, b), 4); err != nil {
+	if err := execAll(k.s.pool.SendBatch(ctx, b), b.Len()); err != nil {
 		return fmt.Errorf("store: put: %w", err)
 	}
 	return nil
@@ -199,10 +194,8 @@ func (k *KV) Delete(ctx context.Context, bucket string, name []byte) error {
 	}
 	hidden := k.sealer.LookupKey(bucket, name)
 	b := k.s.batch()
-	b.Queue(lockSharedSQL, k.accountLock)
-	b.Queue(lockSQL, lockID(hidden))
 	b.Queue(kvDeleteSQL, k.s.tenantID, k.s.accountID, bucket, hidden)
-	if err := execAll(k.s.pool.SendBatch(ctx, b), 4); err != nil {
+	if err := execAll(k.s.pool.SendBatch(ctx, b), b.Len()); err != nil {
 		return fmt.Errorf("store: delete: %w", err)
 	}
 	return nil
@@ -213,9 +206,8 @@ func (k *KV) DeleteAll(ctx context.Context) error {
 		return ErrClosed
 	}
 	b := k.s.batch()
-	b.Queue(lockSQL, k.accountLock)
 	b.Queue(kvDeleteAllSQL, k.s.tenantID, k.s.accountID)
-	if err := execAll(k.s.pool.SendBatch(ctx, b), 3); err != nil {
+	if err := execAll(k.s.pool.SendBatch(ctx, b), b.Len()); err != nil {
 		return fmt.Errorf("store: delete all: %w", err)
 	}
 	return nil
@@ -265,7 +257,7 @@ func (k *KV) Scan(ctx context.Context, bucket string, fn func(name, value []byte
 }
 
 // Update holds a pooled connection while fn runs, so fn must not call the store; fn returning nil deletes the row.
-func (k *KV) Update(ctx context.Context, bucket string, name []byte, fn func(old []byte, ok bool) ([]byte, error)) (err error) {
+func (k *KV) Update(ctx context.Context, bucket string, name []byte, fn func(old []byte, ok bool) ([]byte, error)) error {
 	if err := checkName(bucket, name); err != nil {
 		return err
 	}
@@ -273,40 +265,32 @@ func (k *KV) Update(ctx context.Context, bucket string, name []byte, fn func(old
 		return ErrClosed
 	}
 	hidden := k.sealer.LookupKey(bucket, name)
+	args := []any{k.s.tenantID, k.s.accountID, bucket, hidden}
+	claim := append(args[:len(args):len(args)], placeholder)
 	b := k.s.txBatch()
-	b.Queue(lockSharedSQL, k.accountLock)
-	b.Queue(lockSQL, lockID(hidden))
-	b.Queue(kvGetSQL, k.s.tenantID, k.s.accountID, bucket, hidden)
+	b.Queue(kvClaimSQL, claim...)
+	b.Queue(kvLockSQL, args...)
 	br := k.s.pool.SendBatch(ctx, b)
 	tx := br.Tx()
 	defer func() {
-		if tx == nil {
-			return
-		}
 		cctx, cancel := cleanupContext(ctx)
 		defer cancel()
 		_ = tx.Rollback(cctx)
 	}()
-	var sealed []byte
-	found := true
-	for range 4 {
-		if _, e := br.Exec(); e != nil && err == nil {
-			err = e
-		}
-	}
-	if e := br.QueryRow().Scan(&sealed); errors.Is(e, pgx.ErrNoRows) {
-		found = false
-	} else if e != nil && err == nil {
-		err = e
-	}
-	if e := br.Close(); e != nil && err == nil {
-		err = e
-	}
+	claimed, sealed, err := readClaim(br)
 	if err != nil {
 		return fmt.Errorf("store: update: %w", err)
 	}
+	for attempt := 1; !claimed && sealed == nil; attempt++ {
+		if attempt == updateAttempts {
+			return ErrContention
+		}
+		if claimed, sealed, err = claimOrLock(ctx, tx, claim, args); err != nil {
+			return fmt.Errorf("store: update: %w", err)
+		}
+	}
 	var old []byte
-	if found {
+	if !claimed {
 		gotName, value, err := k.open(bucket, hidden, sealed)
 		if err != nil {
 			return err
@@ -316,23 +300,23 @@ func (k *KV) Update(ctx context.Context, bucket string, name []byte, fn func(old
 		}
 		old = value
 	}
-	next, err := fn(old, found)
+	next, err := fn(old, !claimed)
 	if err != nil {
 		return err
 	}
 	switch {
-	case next == nil && found:
-		if _, err := tx.Exec(ctx, kvDeleteSQL, k.s.tenantID, k.s.accountID, bucket, hidden); err != nil {
+	case next == nil && !claimed:
+		if _, err := tx.Exec(ctx, kvDeleteSQL, args...); err != nil {
 			return fmt.Errorf("store: update: %w", err)
 		}
-	case next == nil, found && bytes.Equal(next, old):
+	case next == nil, !claimed && bytes.Equal(next, old):
 		return nil
 	default:
 		sealedNext, err := k.seal(bucket, name, next)
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, kvPutSQL, k.s.tenantID, k.s.accountID, bucket, hidden, sealedNext); err != nil {
+		if _, err := tx.Exec(ctx, kvRewriteSQL, append(args, sealedNext)...); err != nil {
 			return fmt.Errorf("store: update: %w", err)
 		}
 	}
@@ -340,4 +324,43 @@ func (k *KV) Update(ctx context.Context, bucket string, name []byte, fn func(old
 		return fmt.Errorf("store: update: %w", err)
 	}
 	return nil
+}
+
+var placeholder = make([]byte, seal.Overhead)
+
+func readClaim(br pgx.BatchResults) (claimed bool, sealed []byte, err error) {
+	if _, err := br.Exec(); err != nil {
+		_ = br.Close()
+		return false, nil, err
+	}
+	if _, err := br.Exec(); err != nil {
+		_ = br.Close()
+		return false, nil, err
+	}
+	tag, err := br.Exec()
+	if err != nil {
+		_ = br.Close()
+		return false, nil, err
+	}
+	claimed = tag.RowsAffected() == 1
+	if err := br.QueryRow().Scan(&sealed); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		_ = br.Close()
+		return false, nil, err
+	}
+	return claimed, sealed, br.Close()
+}
+
+func claimOrLock(ctx context.Context, tx pgx.Tx, claim, args []any) (claimed bool, sealed []byte, err error) {
+	tag, err := tx.Exec(ctx, kvClaimSQL, claim...)
+	if err != nil {
+		return false, nil, err
+	}
+	if tag.RowsAffected() == 1 {
+		return true, nil, nil
+	}
+	err = tx.QueryRow(ctx, kvLockSQL, args...).Scan(&sealed)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil, nil
+	}
+	return false, sealed, err
 }

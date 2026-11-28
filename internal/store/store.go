@@ -16,12 +16,16 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgconn/ctxwatch"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/comms-broker/gm-runner/internal/keys"
 )
 
 const (
 	PoolConns            = 2
+	MaxConns             = PoolConns + 2
 	ApplicationName      = "gm-runner"
 	InboxApplicationName = "gm-runner-inbox"
+	AuxApplicationName   = "gm-runner-aux"
 
 	setConfigSQL   = "SELECT set_config('app.tenant_id', $1, true), set_config('app.account_id', $2, true)"
 	accountSQL     = "SELECT id, tenant_id, channel, expected_number, wrapped_key, sandbox FROM accounts WHERE id = $1"
@@ -33,6 +37,7 @@ var (
 	ErrInvalidConfig   = errors.New("store: invalid configuration")
 	ErrAccountNotFound = errors.New("store: account row not visible")
 	ErrClosed          = errors.New("store: closed")
+	ErrAccountDeleted  = keys.ErrAccountDeleted
 
 	tenantIDPattern  = regexp.MustCompile(`^ten_[0-9a-f]{16}$`)
 	accountIDPattern = regexp.MustCompile(`^acc_[0-9a-f]{16}$`)
@@ -48,7 +53,8 @@ type Store struct {
 	tenantID  string
 	accountID string
 	pool      *pgxpool.Pool
-	inbox     inbox
+	inbox     dedicated
+	aux       dedicated
 	closed    atomic.Bool
 }
 
@@ -75,12 +81,14 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	setApplicationName(poolCfg.ConnConfig, ApplicationName)
 	poolCfg.ConnConfig.BuildContextWatcherHandler = cancelOnContext
 
-	inboxCfg, err := pgx.ParseConfig(cfg.DSN)
+	inboxCfg, err := dedicatedConfig(cfg.DSN, InboxApplicationName)
 	if err != nil {
-		return nil, fmt.Errorf("%w: cannot parse the database URL", ErrInvalidConfig)
+		return nil, err
 	}
-	setApplicationName(inboxCfg, InboxApplicationName)
-	inboxCfg.BuildContextWatcherHandler = cancelOnContext
+	auxCfg, err := dedicatedConfig(cfg.DSN, AuxApplicationName)
+	if err != nil {
+		return nil, err
+	}
 
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
@@ -94,8 +102,19 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		tenantID:  cfg.TenantID,
 		accountID: cfg.AccountID,
 		pool:      pool,
-		inbox:     inbox{cfg: inboxCfg},
+		inbox:     dedicated{cfg: inboxCfg},
+		aux:       dedicated{cfg: auxCfg},
 	}, nil
+}
+
+func dedicatedConfig(dsn, applicationName string) (*pgx.ConnConfig, error) {
+	cfg, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("%w: cannot parse the database URL", ErrInvalidConfig)
+	}
+	setApplicationName(cfg, applicationName)
+	cfg.BuildContextWatcherHandler = cancelOnContext
+	return cfg, nil
 }
 
 func cancelOnContext(pc *pgconn.PgConn) ctxwatch.Handler {
@@ -112,9 +131,8 @@ func (s *Store) Close() {
 	if s.closed.Swap(true) {
 		return
 	}
-	s.inbox.lock.lockUncancellable()
-	s.inbox.drop()
-	s.inbox.lock.unlock()
+	s.inbox.close()
+	s.aux.close()
 	s.pool.Close()
 }
 
@@ -174,6 +192,12 @@ func (s *Store) Account(ctx context.Context) (Account, error) {
 	}
 	if err := br.Close(); err != nil {
 		return Account{}, fmt.Errorf("store: account: %w", err)
+	}
+	if a.ID != s.accountID || a.TenantID != s.tenantID {
+		return Account{}, ErrAccountNotFound
+	}
+	if a.WrappedKey == nil {
+		return Account{}, ErrAccountDeleted
 	}
 	if channel != nil {
 		a.Channel = *channel

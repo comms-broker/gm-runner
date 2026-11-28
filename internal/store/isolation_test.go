@@ -78,6 +78,7 @@ func TestIsolationWithMismatchedIDs(t *testing.T) {
 		{"another tenant's account under own tenant", w.a1.TenantID, w.b1.AccountID},
 		{"unknown account", w.a1.TenantID, testdb.NewAccountID(t)},
 	}
+	w.f1.store.Close()
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			f := openFixture(t, w.a1, c.tenant, c.account, sharedKey)
@@ -96,7 +97,11 @@ func TestIsolationWithMismatchedIDs(t *testing.T) {
 			if err := f.store.AppendInbox(ctx, f.sealEvent(t, "intruder")); err == nil {
 				t.Fatal("inbox insert succeeded")
 			}
-			if n, err := f.store.InboxBacklog(ctx); err != nil || n != 0 {
+			own := int64(0)
+			if c.account == w.a1.AccountID {
+				own = 1
+			}
+			if n, err := f.store.InboxBacklog(ctx); err != nil || (n != 0 && n != own) {
 				t.Fatalf("backlog %d %v", n, err)
 			}
 			if err := f.kv.DeleteAll(ctx); err != nil {
@@ -173,41 +178,58 @@ func TestIsolationInRawSQL(t *testing.T) {
 	}
 }
 
-func TestConnectionWithoutSettingsSeesNothing(t *testing.T) {
+func TestSettingsGrantNothingBeyondTheLogin(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	ctx := ctxT(t)
 	conn := runnerConn(t, w.a1)
-	for _, q := range []string{
-		"SELECT count(*) FROM device_store",
-		"SELECT count(*) FROM accounts",
+	own := w.a1.AccountID
+	for _, settings := range [][2]string{
+		{"", ""},
+		{w.a1.TenantID, ""},
+		{w.a2.TenantID, w.a2.AccountID},
+		{w.b1.TenantID, w.b1.AccountID},
 	} {
-		if n := countAsRunner(t, conn, "", "", q); n != 0 {
-			t.Errorf("%s without settings: %d", q, n)
+		tenant, account := settings[0], settings[1]
+		for _, q := range []string{
+			"SELECT count(*) FROM device_store WHERE account_id <> $1",
+			"SELECT count(*) FROM accounts WHERE id <> $1",
+		} {
+			if n := countAsRunner(t, conn, tenant, account, q, own); n != 0 {
+				t.Errorf("%s with settings %v: %d", q, settings, n)
+			}
+		}
+		for _, other := range []string{w.a2.AccountID, w.b1.AccountID} {
+			if n := countAsRunner(t, conn, tenant, account, "SELECT inbox_backlog($1)", other); n != 0 {
+				t.Errorf("backlog of another account with settings %v: %d", settings, n)
+			}
+		}
+		payload := make([]byte, 40)
+		for _, target := range []*testdb.Account{w.a2, w.b1} {
+			for _, wr := range []struct {
+				sql  string
+				args []any
+			}{
+				{"INSERT INTO inbox (tenant_id, account_id, payload) VALUES ($1, $2, $3)", []any{target.TenantID, target.AccountID, payload}},
+				{"INSERT INTO device_store (tenant_id, account_id, bucket, key, value) VALUES ($1, $2, 'b', $3, $4)", []any{target.TenantID, target.AccountID, bytes.Repeat([]byte{2}, 32), payload}},
+			} {
+				if _, err := asRunner(ctx, conn, tenant, account, wr.sql, wr.args...); sqlState(err) != "42501" {
+					t.Errorf("%s for another account with settings %v: %v", wr.sql, settings, err)
+				}
+			}
+		}
+		for _, q := range []string{"UPDATE device_store SET updated_at = now() WHERE account_id <> $1", "DELETE FROM device_store WHERE account_id <> $1"} {
+			if tag, err := asRunner(ctx, conn, tenant, account, q, own); err != nil || tag.RowsAffected() != 0 {
+				t.Errorf("%s with settings %v: %d rows %v", q, settings, tag.RowsAffected(), err)
+			}
 		}
 	}
-	if n := countAsRunner(t, conn, "", "", "SELECT inbox_backlog($1)", w.a1.AccountID); n != 0 {
-		t.Errorf("backlog without settings: %d", n)
+	var rows int
+	if err := w.a1.Superuser.QueryRow(ctx, "SELECT count(*) FROM device_store WHERE account_id IN ($1, $2)", w.a2.AccountID, w.b1.AccountID).Scan(&rows); err != nil {
+		t.Fatal(err)
 	}
-	if n := countAsRunner(t, conn, w.a1.TenantID, "", "SELECT count(*) FROM device_store"); n != 0 {
-		t.Errorf("tenant-only settings see %d rows", n)
-	}
-	payload := make([]byte, 40)
-	for _, wr := range []struct {
-		sql  string
-		args []any
-	}{
-		{"INSERT INTO inbox (tenant_id, account_id, payload) VALUES ($1, $2, $3)", []any{w.a1.TenantID, w.a1.AccountID, payload}},
-		{"INSERT INTO device_store (tenant_id, account_id, bucket, key, value) VALUES ($1, $2, 'b', $3, $4)", []any{w.a1.TenantID, w.a1.AccountID, bytes.Repeat([]byte{2}, 32), payload}},
-	} {
-		if _, err := asRunner(ctx, conn, "", "", wr.sql, wr.args...); sqlState(err) != "42501" {
-			t.Errorf("%s without settings: %v", wr.sql, err)
-		}
-	}
-	for _, q := range []string{"UPDATE device_store SET updated_at = now()", "DELETE FROM device_store"} {
-		if tag, err := asRunner(ctx, conn, "", "", q); err != nil || tag.RowsAffected() != 0 {
-			t.Errorf("%s without settings: %d rows %v", q, tag.RowsAffected(), err)
-		}
+	if rows != 2 {
+		t.Fatalf("other accounts hold %d rows, want 2", rows)
 	}
 }
 
@@ -262,6 +284,11 @@ func TestStatementsOutsideTheGrantsFail(t *testing.T) {
 		{"TRUNCATE device_store", nil},
 		{"CREATE TABLE intruder (x int)", nil},
 		{"SELECT set_config('session_replication_role', 'replica', true)", nil},
+		{"SELECT pg_advisory_xact_lock(1)", nil},
+		{"SELECT pg_try_advisory_lock(1)", nil},
+		{"SELECT pg_notify('runner', 'x')", nil},
+		{"SELECT count(*) FROM runner_leases", nil},
+		{"SELECT count(*) FROM runner_logins", nil},
 	} {
 		if _, err := asRunner(ctx, conn, t1, a1, c.sql, c.args...); sqlState(err) != "42501" {
 			t.Errorf("%s: got %v, want insufficient_privilege", c.sql, err)
