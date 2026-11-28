@@ -147,6 +147,9 @@ func (s *service) mediaError(ctx context.Context, err error) error {
 			return status.Error(codes.NotFound, "the attachment is gone")
 		}
 	}
+	if s.opts.MediaCorrupt != nil && s.opts.MediaCorrupt(err) {
+		return status.Error(codes.DataLoss, "the attachment failed its integrity check")
+	}
 	switch {
 	case errors.Is(err, engine.ErrNotPaired), errors.Is(err, engine.ErrNotConnected):
 		return status.Error(codes.FailedPrecondition, "no connected session can fetch the attachment")
@@ -154,14 +157,10 @@ func (s *service) mediaError(ctx context.Context, err error) error {
 		return status.Error(codes.InvalidArgument, "the descriptor is invalid")
 	case errors.Is(err, engine.ErrMediaTooLarge):
 		return errMediaTooLarge
-	case errors.Is(err, engine.ErrMediaDeadline), errors.Is(err, engine.ErrMediaStalled), errors.Is(err, context.DeadlineExceeded):
-		return status.Error(codes.DeadlineExceeded, "the attachment download exceeded its deadline")
 	case errors.Is(err, engine.ErrStopped):
 		return status.Error(codes.Unavailable, "the engine is not running")
-	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
-		return status.Error(codes.Unavailable, "the attachment download broke")
 	}
-	return status.Error(codes.Internal, "the attachment download failed")
+	return status.Error(codes.Unavailable, "the attachment download failed, retry later")
 }
 
 type onceCloser struct {

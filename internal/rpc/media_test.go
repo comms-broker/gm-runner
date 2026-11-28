@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -20,7 +21,10 @@ import (
 	"github.com/comms-broker/gm-runner/internal/rpc"
 )
 
-var errGone = errors.New("media gone")
+var (
+	errGone    = errors.New("media gone")
+	errCorrupt = errors.New("message authentication failed")
+)
 
 type trackedBody struct {
 	r      io.Reader
@@ -260,13 +264,17 @@ func TestFetchMediaErrors(t *testing.T) {
 		{"not connected", engine.ErrNotConnected, codes.FailedPrecondition},
 		{"invalid", engine.ErrInvalidMedia, codes.InvalidArgument},
 		{"too large", engine.ErrMediaTooLarge, codes.ResourceExhausted},
-		{"deadline", engine.ErrMediaDeadline, codes.DeadlineExceeded},
-		{"stalled", engine.ErrMediaStalled, codes.DeadlineExceeded},
-		{"ctx deadline", context.DeadlineExceeded, codes.DeadlineExceeded},
+		{"deadline", engine.ErrMediaDeadline, codes.Unavailable},
+		{"stalled", engine.ErrMediaStalled, codes.Unavailable},
+		{"ctx deadline", context.DeadlineExceeded, codes.Unavailable},
 		{"stopped", engine.ErrStopped, codes.Unavailable},
-		{"other", errors.New("COOKIESECRET in a library error"), codes.Internal},
+		{"corrupt", fmt.Errorf("failed to decrypt chunk #1: %w", errCorrupt), codes.DataLoss},
+		{"other", errors.New("COOKIESECRET in a library error"), codes.Unavailable},
 	}
-	h := newHarness(t, func(o *rpc.Options) { o.MediaGone = []error{errGone} })
+	h := newHarness(t, func(o *rpc.Options) {
+		o.MediaGone = []error{errGone}
+		o.MediaCorrupt = func(err error) bool { return errors.Is(err, errCorrupt) }
+	})
 	for _, tc := range cases {
 		t.Run("open/"+tc.name, func(t *testing.T) {
 			h.eng.mu.Lock()

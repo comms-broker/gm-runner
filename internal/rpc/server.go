@@ -40,6 +40,7 @@ type Options struct {
 	Logger               *slog.Logger
 	MediaMaxBytes        int64
 	MediaGone            []error
+	MediaCorrupt         func(error) bool
 	QRLifetime           time.Duration
 	EmojiLifetime        time.Duration
 	PairTimeout          time.Duration
