@@ -314,7 +314,7 @@ func (p *Publisher) send(e *entry) error {
 }
 
 func (p *Publisher) complete(g *group, e *entry, err error) {
-	if err != nil && !isPermanent(err) {
+	if err != nil && transport.IsRetryable(err) {
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		if p.closed {
@@ -364,11 +364,6 @@ func (p *Publisher) minPendingLocked() uint64 {
 func (p *Publisher) broadcastLocked() {
 	close(p.changed)
 	p.changed = make(chan struct{})
-}
-
-func isPermanent(err error) bool {
-	var perm *transport.PermanentError
-	return errors.As(err, &perm)
 }
 
 func backoff(attempt int, lo, hi time.Duration, jitter func(int64) int64) time.Duration {

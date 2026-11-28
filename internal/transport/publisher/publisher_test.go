@@ -260,25 +260,36 @@ type busFunc func(context.Context, transport.Event) error
 
 func (f busFunc) Put(ctx context.Context, e transport.Event) error { return f(ctx, e) }
 
-func TestUnclassifiedErrorsAreRetried(t *testing.T) {
+func TestUnclassifiedErrorsArePermanent(t *testing.T) {
 	bus := transporttest.NewBus()
+	unclassified := errors.New("unclassified")
 	var calls atomic.Int64
 	sink := busFunc(func(ctx context.Context, e transport.Event) error {
 		if calls.Add(1) == 1 {
-			return errors.New("unclassified")
+			return unclassified
 		}
 		return bus.Put(ctx, e)
 	})
-	p := New(sink, fastOptions())
+	var dropped atomic.Int64
+	opts := fastOptions()
+	opts.OnDrop = func(_ string, err error) {
+		if !errors.Is(err, unclassified) || !transport.IsPermanent(err) {
+			t.Errorf("OnDrop err=%v", err)
+		}
+		dropped.Add(1)
+	}
+	p := New(sink, opts)
 	t.Cleanup(func() { _ = p.Close() })
-	if err := p.Enqueue("g", event("g", 0)); err != nil {
-		t.Fatal(err)
+	for i := range 2 {
+		if err := p.Enqueue("g", event("g", i)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := p.Flush(waitCtx(t)); err != nil {
 		t.Fatal(err)
 	}
-	if len(bus.Events()) != 1 || calls.Load() != 2 {
-		t.Fatalf("delivered=%d calls=%d", len(bus.Events()), calls.Load())
+	if d := bus.Events(); len(d) != 1 || string(d[0].Detail) != `{"group":"g","n":1}` || calls.Load() != 2 || dropped.Load() != 1 {
+		t.Fatalf("delivered=%v calls=%d dropped=%d", d, calls.Load(), dropped.Load())
 	}
 }
 

@@ -44,6 +44,7 @@ func IsRetryable(err error) bool {
 	return errors.As(err, &r)
 }
 
+// IsPermanent reports whether a non-nil err is not marked retryable: unclassified errors are permanent.
 func IsPermanent(err error) bool {
 	return err != nil && !IsRetryable(err)
 }
