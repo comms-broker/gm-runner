@@ -208,7 +208,7 @@ func TestNeverMoreThanFourDatabaseConnections(t *testing.T) {
 func TestSecondInstanceWaitsForTheLeaseAndTakesOver(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.script(pairedScript(conversation("1001", false, true, alice)))
+	e.script(pairedScript(conversation("1001", false, true, alice), map[string]any{"wait_ms": 10_000}, message("1001", "m-after", alice, "after the takeover")))
 	first := e.start()
 	first.waitState(runnerv1.EngineState_ENGINE_STATE_CONNECTED, 0)
 	eventually(t, "the first instance's row", func() bool { return len(e.inbox()) == 1 })
@@ -233,6 +233,9 @@ func TestSecondInstanceWaitsForTheLeaseAndTakesOver(t *testing.T) {
 	second.ready()
 	second.waitState(runnerv1.EngineState_ENGINE_STATE_CONNECTED, 0)
 	eventually(t, "the second instance's row", func() bool { return len(e.inbox()) == 2 })
+	if got := keysOf(e.inbox()); got[0].kind != "contact" || got[1] != (key{"message", "m-after"}) {
+		t.Fatalf("rows %v; want the first instance's contact row once and the second instance continuing with m-after", got)
+	}
 	if err := second.stop(); err != nil {
 		t.Fatal(err)
 	}
@@ -428,7 +431,7 @@ func TestLeaseStolenDuringTheDrainWritesNothingAndFails(t *testing.T) {
 	eventually(t, "rows to flow", func() bool { return len(e.inbox()) >= 5 })
 	e.stallInbox()
 	time.Sleep(300 * time.Millisecond)
-	rows, devices := len(e.inbox()), e.deviceRows()
+	rows, devices, saves := len(e.inbox()), e.deviceRows(), in.logLines("session_saved")
 	in.cancel()
 	eventually(t, "the drain to start", func() bool { return in.logLines("drain") > 0 })
 	thief := strings.Repeat("f", 32)
@@ -445,7 +448,7 @@ func TestLeaseStolenDuringTheDrainWritesNothingAndFails(t *testing.T) {
 	if got := len(e.inbox()); got != rows {
 		t.Fatalf("inbox rows %d at the drain, %d after the lease was lost", rows, got)
 	}
-	if e.deviceRows() != devices || in.logLines("session_saved") != 0 {
+	if e.deviceRows() != devices || in.logLines("session_saved") != saves {
 		t.Fatalf("the device store was written after the lease was lost\n%s", in.logs())
 	}
 	if e.count("SELECT count(*) FROM runner_leases WHERE account_id = $1 AND instance = $2", e.acct.AccountID, thief) != 1 {

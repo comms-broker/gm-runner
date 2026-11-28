@@ -284,13 +284,18 @@ func TestRefusedStepIsRedeliveredAfterReconnect(t *testing.T) {
 
 func TestControlSteps(t *testing.T) {
 	s := fast(mustScript(t, script(`{"phone": "unreachable"}`, `{"wait_ms": 2}`, `{"phone": "reachable"}`, `{"disconnect": {}}`, conv1, `{"stop": "replaced"}`, `{"stop": "outdated"}`, `{"stop": "connect_failure"}`, `{"stop": "logged_out"}`)))
-	s.Paired = true
+	s.Paired, s.NewerVersion = true, true
 	c, col := newFake(t, s, fake.Options{})
 	if err := c.Connect(context.Background(), 1); err != nil {
 		t.Fatal(err)
 	}
 	col.waitFor(t, func(ev engine.Event) bool { return ev == engine.Disconnected{Epoch: 1} })
-	evs := col.all()
+	var evs []engine.Event
+	for _, ev := range col.all() {
+		if _, ok := ev.(engine.SessionChanged); !ok {
+			evs = append(evs, ev)
+		}
+	}
 	if evs[1] != (engine.PhoneUnreachable{Epoch: 1}) || evs[2] != (engine.PhoneReachable{Epoch: 1}) {
 		t.Fatalf("phone events = %+v", evs)
 	}
@@ -459,6 +464,102 @@ func TestSendOutcomes(t *testing.T) {
 	defer cancel()
 	if _, err := c.Send(ctx, engine.SendRequest{ID: "s", Chat: chat, Text: "x"}); !errors.Is(err, engine.ErrOutcomeUnknown) {
 		t.Fatalf("Send cut short = %v", err)
+	}
+}
+
+func TestScriptedTimestampsAndRedelivery(t *testing.T) {
+	s := fast(mustScript(t, script(conv1,
+		`{"message": {"chat": "1", "id": "a", "from": "+15550100021", "text": "x", "ts": "2026-11-02T10:00:01+01:00"}}`,
+		`{"edit": {"chat": "1", "id": "a", "text": "y", "ts": "2026-11-02T09:00:02Z"}}`,
+		`{"revoke": {"chat": "1", "id": "a", "ts": "2026-11-02T09:00:03Z"}}`,
+		`{"redeliver": {"chat": "1", "id": "a"}}`)))
+	s.Paired = true
+	c, col := newFake(t, s, fake.Options{})
+	if err := c.Connect(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	events := col.waitData(t, 5)
+	at := func(sec int) time.Time { return time.Date(2026, 11, 2, 9, 0, sec, 0, time.UTC) }
+	first, again := events[1].(engine.Message), events[4].(engine.Message)
+	if !first.Timestamp.Equal(at(1)) || first.Timestamp.Location() != time.UTC || first.Redelivered {
+		t.Fatalf("message = %+v", first)
+	}
+	if e := events[2].(engine.Edit); !e.Timestamp.Equal(at(2)) {
+		t.Fatalf("edit = %+v", e)
+	}
+	if r := events[3].(engine.Revoke); !r.Timestamp.Equal(at(3)) {
+		t.Fatalf("revoke = %+v", r)
+	}
+	if !again.Redelivered || again.ID != "a" || again.Text != "x" || !again.Timestamp.Equal(at(1)) {
+		t.Fatalf("redelivered = %+v", again)
+	}
+}
+
+func TestSessionCarriesTheScriptPosition(t *testing.T) {
+	src := script(conv1, `{"message": {"chat": "1", "id": "a", "from": "+15550100021", "text": "x"}}`, `{"wait_ms": 60000}`, `{"message": {"chat": "1", "id": "b", "from": "+15550100021", "text": "y"}}`)
+	s := fast(mustScript(t, src))
+	s.Paired = true
+	c, col := newFake(t, s, fake.Options{})
+	if err := c.Connect(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	col.waitData(t, 2)
+	changed := 0
+	for _, ev := range col.all() {
+		if _, ok := ev.(engine.SessionChanged); ok {
+			changed++
+		}
+	}
+	if changed < 2 {
+		t.Fatalf("%d SessionChanged events after two taken steps, want one per step", changed)
+	}
+	sess, err := c.Session()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Disconnect()
+	restored, rcol := newFake(t, fast(mustScript(t, src)), fake.Options{Session: sess})
+	if err := restored.Connect(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if got := rcol.data(); len(got) != 0 {
+		t.Fatalf("the restored fake played %+v again instead of resuming in the wait", got)
+	}
+}
+
+func TestAttachmentFetchFailures(t *testing.T) {
+	data := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 64))
+	att := func(id, fetch string) string {
+		return `{"message": {"chat": "1", "id": "` + id + `", "from": "+15550100021", "attachment": {"mime_type": "image/png", "data_base64": "` + data + `", "fetch": "` + fetch + `"}}}`
+	}
+	s := fast(mustScript(t, script(conv1, att("ok", ""), att("corrupt", "corrupt"), att("gone", "gone"), att("later", "unavailable"))))
+	s.Paired = true
+	c, col := newFake(t, s, fake.Options{})
+	if err := c.Connect(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	events := col.waitData(t, 5)
+	media := func(i int) engine.Media { return events[i].(engine.Message).Attachments[0].Media }
+	body, err := c.FetchMedia(context.Background(), media(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, err := io.ReadAll(body); err != nil || len(b) != 64 {
+		t.Fatalf("intact attachment = %d bytes, %v", len(b), err)
+	}
+	body, err = c.FetchMedia(context.Background(), media(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, err := io.ReadAll(body); !errors.Is(err, fake.ErrCorruptMedia) || len(b) != 32 {
+		t.Fatalf("corrupt attachment = %d bytes, %v", len(b), err)
+	}
+	if _, err := c.FetchMedia(context.Background(), media(3)); !errors.Is(err, fake.ErrUnknownMedia) {
+		t.Fatalf("gone attachment = %v", err)
+	}
+	if _, err := c.FetchMedia(context.Background(), media(4)); !errors.Is(err, fake.ErrMediaUnavailable) {
+		t.Fatalf("unavailable attachment = %v", err)
 	}
 }
 

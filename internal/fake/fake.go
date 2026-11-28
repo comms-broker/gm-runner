@@ -26,11 +26,13 @@ const (
 )
 
 var (
-	ErrNotPaired      = errors.New("fake: no session is paired")
-	ErrConnectFailure = errors.New("fake: scripted connect failure")
-	ErrUnknownMedia   = errors.New("fake: unknown attachment")
-	ErrBadSession     = errors.New("fake: unreadable session")
-	errSuperseded     = errors.New("fake: a newer connection superseded this one")
+	ErrNotPaired        = errors.New("fake: no session is paired")
+	ErrConnectFailure   = errors.New("fake: scripted connect failure")
+	ErrUnknownMedia     = errors.New("fake: unknown attachment")
+	ErrCorruptMedia     = errors.New("fake: the attachment failed its integrity check")
+	ErrMediaUnavailable = errors.New("fake: the attachment is not available right now")
+	ErrBadSession       = errors.New("fake: unreadable session")
+	errSuperseded       = errors.New("fake: a newer connection superseded this one")
 )
 
 var pairingEmojis = []string{"🦊", "🐢", "🌵", "🎈", "🔑", "🧭"}
@@ -45,10 +47,13 @@ type session struct {
 	Fake    bool     `json:"fake"`
 	Account string   `json:"account"`
 	Numbers []string `json:"numbers,omitempty"`
+	Script  string   `json:"script,omitempty"`
+	Cursor  int      `json:"cursor,omitempty"`
 }
 
 type Client struct {
 	script  *Script
+	digest  string
 	account string
 	media   map[string]mediaFixture
 
@@ -61,12 +66,14 @@ type Client struct {
 	conn      *connection
 	pairEpoch uint64
 	sent      int
+	outdated  bool
 	chats     map[string]*ConversationStep
 }
 
 type mediaFixture struct {
-	key  []byte
-	data []byte
+	key   []byte
+	data  []byte
+	fetch string
 }
 
 type connection struct {
@@ -89,14 +96,18 @@ func New(s *Script, o Options) (*Client, error) {
 		}
 		account = e164
 	}
-	c := &Client{script: s, account: account, media: map[string]mediaFixture{}, chats: map[string]*ConversationStep{}}
+	digest, err := scriptDigest(s)
+	if err != nil {
+		return nil, err
+	}
+	c := &Client{script: s, digest: digest, account: account, media: map[string]mediaFixture{}, chats: map[string]*ConversationStep{}}
 	for _, step := range s.Steps {
 		if step.Conversation != nil {
 			c.chats[step.Conversation.ID] = step.Conversation
 		}
 		if m := step.Message; m != nil && m.Attachment != nil {
 			id := mediaID(m.ID)
-			c.media[id] = mediaFixture{key: mediaKey(id), data: m.Attachment.data()}
+			c.media[id] = mediaFixture{key: mediaKey(id), data: m.Attachment.data(), fetch: m.Attachment.Fetch}
 		}
 	}
 	switch {
@@ -109,6 +120,9 @@ func New(s *Script, o Options) (*Client, error) {
 			return nil, ErrBadSession
 		}
 		c.paired, c.account, c.numbers = true, sess.Account, sess.Numbers
+		if sess.Script == digest {
+			c.cursor = min(max(sess.Cursor, 0), len(s.Steps))
+		}
 	case s.Paired:
 		c.paired = true
 		if !s.NumbersUnknown {
@@ -116,6 +130,15 @@ func New(s *Script, o Options) (*Client, error) {
 		}
 	}
 	return c, nil
+}
+
+func scriptDigest(s *Script) (string, error) {
+	b, err := json.Marshal(s.Steps)
+	if err != nil {
+		return "", fmt.Errorf("fake: digest of the script: %w", err)
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:8]), nil
 }
 
 func mediaID(messageID string) string { return "fake-media-" + messageID }
@@ -143,7 +166,7 @@ func (c *Client) Session() ([]byte, error) {
 	if !c.paired {
 		return nil, nil
 	}
-	return json.Marshal(session{Version: sessionVersion, Fake: true, Account: c.account, Numbers: c.numbers})
+	return json.Marshal(session{Version: sessionVersion, Fake: true, Account: c.account, Numbers: c.numbers, Script: c.digest, Cursor: c.cursor})
 }
 
 func (c *Client) OnEvent(handler func(engine.Event) bool) func() {
@@ -191,12 +214,16 @@ func (c *Client) Connect(ctx context.Context, epoch uint64) error {
 	}
 	c.connects++
 	failing := c.connects <= c.script.ConnectFailures
+	outdated := c.outdated && !c.script.NewerVersion
 	c.mu.Unlock()
 	if !pause(ctx, c.interval()) {
 		return ctx.Err()
 	}
-	if failing {
+	switch {
+	case failing:
 		return ErrConnectFailure
+	case outdated:
+		return engine.ErrClientOutdated
 	}
 	connCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	conn := &connection{epoch: epoch, cancel: cancel, done: make(chan struct{})}
@@ -206,7 +233,7 @@ func (c *Client) Connect(ctx context.Context, epoch uint64) error {
 		cancel()
 		return errSuperseded
 	}
-	c.conn = conn
+	c.conn, c.outdated = conn, false
 	c.mu.Unlock()
 	safego.Go("fake.play", func() { c.play(connCtx, conn) })
 	return nil
@@ -248,17 +275,26 @@ func (c *Client) play(ctx context.Context, conn *connection) {
 		step := c.script.Steps[c.cursor]
 		c.mu.Unlock()
 		advance, more := c.perform(ctx, conn, step)
-		if advance {
-			c.mu.Lock()
-			if c.conn == conn {
-				c.cursor++
-			}
-			c.mu.Unlock()
+		if advance && c.advance(conn, false) {
+			c.emit(engine.SessionChanged{})
 		}
 		if !more {
 			return
 		}
 	}
+}
+
+func (c *Client) advance(conn *connection, drop bool) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conn != conn {
+		return false
+	}
+	c.cursor++
+	if drop {
+		c.conn = nil
+	}
+	return true
 }
 
 func (c *Client) learn() {
@@ -283,22 +319,24 @@ func (c *Client) perform(ctx context.Context, conn *connection, step Step) (adva
 		return c.deliver(c.edit(step.Edit))
 	case step.Revoke != nil:
 		return c.deliver(c.revoke(step.Revoke))
+	case step.Redeliver != nil:
+		m := c.message(c.findMessage(step.Redeliver.ID))
+		m.Redelivered = true
+		return c.deliver(m)
 	case step.Disconnect != nil:
-		c.mu.Lock()
-		if c.conn == conn {
-			c.cursor++
-			c.conn = nil
+		if c.advance(conn, true) {
+			c.emit(engine.SessionChanged{})
 		}
-		c.mu.Unlock()
 		conn.cancel()
 		c.emit(engine.Disconnected{Epoch: conn.epoch})
 		return false, false
 	case step.Stop != "":
-		c.mu.Lock()
-		if c.conn == conn {
-			c.cursor++
+		if c.advance(conn, false) {
+			c.mu.Lock()
+			c.outdated = step.Stop == StopOutdated
+			c.mu.Unlock()
+			c.emit(engine.SessionChanged{})
 		}
-		c.mu.Unlock()
 		c.emit(stopEvent(step.Stop, conn.epoch))
 		return false, false
 	case step.Phone == PhoneUnreachable:
@@ -401,7 +439,7 @@ func (c *Client) protocol(chat string) engine.Protocol {
 func (c *Client) message(s *MessageStep) engine.Message {
 	sender, key := c.sender(s.Chat, s.From, s.FromMe)
 	m := engine.Message{
-		Chat: mustChat(s.Chat), ID: s.ID, Sender: sender, SenderKey: key, FromMe: s.FromMe, Timestamp: time.Now().UTC(),
+		Chat: mustChat(s.Chat), ID: s.ID, Sender: sender, SenderKey: key, FromMe: s.FromMe, Timestamp: stamp(s.TS),
 		Protocol: c.protocol(s.Chat), Text: s.Text, ReplyTo: s.ReplyTo,
 	}
 	if s.SendID != "" {
@@ -426,11 +464,18 @@ func (c *Client) message(s *MessageStep) engine.Message {
 	return m
 }
 
+func stamp(ts *time.Time) time.Time {
+	if ts == nil {
+		return time.Now().UTC()
+	}
+	return ts.UTC()
+}
+
 func (c *Client) edit(s *EditStep) engine.Edit {
 	orig := c.findMessage(s.ID)
 	sender, key := c.sender(orig.Chat, orig.From, orig.FromMe)
 	return engine.Edit{
-		Chat: mustChat(s.Chat), ID: s.ID, Sender: sender, SenderKey: key, FromMe: orig.FromMe, Timestamp: time.Now().UTC(),
+		Chat: mustChat(s.Chat), ID: s.ID, Sender: sender, SenderKey: key, FromMe: orig.FromMe, Timestamp: stamp(s.TS),
 		Text: s.Text, Fingerprint: fingerprint(s.Text, ""),
 	}
 }
@@ -438,7 +483,7 @@ func (c *Client) edit(s *EditStep) engine.Edit {
 func (c *Client) revoke(s *RevokeStep) engine.Revoke {
 	orig := c.findMessage(s.ID)
 	sender, key := c.sender(orig.Chat, orig.From, orig.FromMe)
-	return engine.Revoke{Chat: mustChat(s.Chat), ID: s.ID, Sender: sender, SenderKey: key, FromMe: orig.FromMe, Timestamp: time.Now().UTC()}
+	return engine.Revoke{Chat: mustChat(s.Chat), ID: s.ID, Sender: sender, SenderKey: key, FromMe: orig.FromMe, Timestamp: stamp(s.TS)}
 }
 
 func (c *Client) findMessage(id string) *MessageStep {
@@ -606,8 +651,19 @@ func (c *Client) FetchMedia(ctx context.Context, m engine.Media) (io.ReadCloser,
 		return nil, err
 	}
 	fixture, ok := c.media[m.ID()]
-	if !ok || !bytes.Equal(fixture.key, m.Key()) {
+	if !ok || !bytes.Equal(fixture.key, m.Key()) || fixture.fetch == FetchGone {
 		return nil, ErrUnknownMedia
+	}
+	switch fixture.fetch {
+	case FetchUnavailable:
+		return nil, ErrMediaUnavailable
+	case FetchCorrupt:
+		half := fixture.data[:len(fixture.data)/2]
+		return io.NopCloser(io.MultiReader(bytes.NewReader(half), errReader{ErrCorruptMedia})), nil
 	}
 	return io.NopCloser(bytes.NewReader(fixture.data)), nil
 }
+
+type errReader struct{ err error }
+
+func (r errReader) Read([]byte) (int, error) { return 0, r.err }

@@ -215,7 +215,7 @@ func TestMemoryOfTheBinaryStaysUnder128MiB(t *testing.T) {
 func TestSecondProcessTakesOverWhenTheFirstIsKilled(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.script(pairedScript(conversation("1001", false, true, alice)))
+	e.script(pairedScript(conversation("1001", false, true, alice), map[string]any{"wait_ms": 10_000}, message("1001", "m-after", alice, "after the takeover")))
 	first := e.spawn(t)
 	a := first.instance()
 	a.waitState(runnerv1.EngineState_ENGINE_STATE_CONNECTED, 0)
@@ -243,6 +243,9 @@ func TestSecondProcessTakesOverWhenTheFirstIsKilled(t *testing.T) {
 	b.waitState(runnerv1.EngineState_ENGINE_STATE_CONNECTED, 0)
 	t.Logf("the second process took over %v after the kill", time.Since(killed).Round(time.Second))
 	eventually(t, "the second process's row", func() bool { return len(e.inbox()) == 2 })
+	if got := keysOf(e.inbox()); got[0].kind != "contact" || got[1] != (key{"message", "m-after"}) {
+		t.Fatalf("rows %v; want the killed process's contact row once and the second process continuing with m-after", got)
+	}
 	second.signal(syscall.SIGTERM)
 	if err := second.wait(time.Minute); err != nil {
 		t.Fatalf("exit after SIGTERM: %v", err)

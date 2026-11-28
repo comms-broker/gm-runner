@@ -391,7 +391,7 @@ func (r *runner) startListeners(c *cleanup) error {
 		Logger:         r.log,
 		MediaMaxBytes:  cfg.MediaMaxBytes(),
 		MediaGone:      []error{gm.ErrMediaGone, fake.ErrUnknownMedia},
-		MediaCorrupt:   gm.MediaCorrupt,
+		MediaCorrupt:   mediaCorrupt,
 		ServerOptions:  tr.serverOptions(),
 	})
 	if err != nil {
@@ -441,6 +441,10 @@ func (r *runner) startListeners(c *cleanup) error {
 		r.stopServers(ctx)
 	})
 	return nil
+}
+
+func mediaCorrupt(err error) bool {
+	return gm.MediaCorrupt(err) || errors.Is(err, fake.ErrCorruptMedia)
 }
 
 func (r *runner) startBacklog(c *cleanup) {

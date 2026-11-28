@@ -26,6 +26,9 @@ func TestParseScriptAccepts(t *testing.T) {
 		`{"pair": {"outcome": "success"}, "steps": []}`,
 		script(`{"disconnect": {}}`, `{"stop": "replaced"}`, `{"stop": "logged_out"}`, `{"stop": "connect_failure"}`, `{"stop": "outdated"}`, `{"phone": "unreachable"}`, `{"phone": "reachable"}`, `{"wait_ms": 5}`),
 		script(`{"conversation": {"id": "2", "group": true, "name": "G", "rcs": true, "participants": [{"address": "+15550100021"}, {"address": "SHORTCODE", "name": "S"}]}}`),
+		`{"newer_version": true, "steps": []}`,
+		script(conv1, `{"message": {"chat": "1", "id": "a", "from": "+15550100021", "text": "hi", "ts": "2026-11-02T09:00:01Z"}}`, `{"edit": {"chat": "1", "id": "a", "text": "hey", "ts": "2026-11-02T09:00:02Z"}}`, `{"revoke": {"chat": "1", "id": "a", "ts": "2026-11-02T09:00:03Z"}}`, `{"redeliver": {"chat": "1", "id": "a"}}`),
+		script(conv1, `{"message": {"chat": "1", "id": "a", "from_me": true, "attachment": {"mime_type": "image/png", "data_base64": "AQID", "fetch": "corrupt"}}}`, `{"message": {"chat": "1", "id": "b", "from_me": true, "attachment": {"mime_type": "image/png", "data_base64": "AQID", "fetch": "gone"}}}`, `{"message": {"chat": "1", "id": "c", "from_me": true, "attachment": {"mime_type": "image/png", "data_base64": "AQID", "fetch": "unavailable"}}}`),
 	}
 	for _, src := range tests {
 		if _, err := fake.ParseScript([]byte(src)); err != nil {
@@ -93,6 +96,13 @@ func TestParseScriptRejects(t *testing.T) {
 		"edit without text":         script(conv1, `{"message": {"chat": "1", "id": "a", "from_me": true, "text": "x"}}`, `{"edit": {"chat": "1", "id": "a", "text": " "}}`),
 		"revoke unknown":            script(conv1, `{"revoke": {"chat": "1", "id": "a"}}`),
 		"revoke before declaration": script(`{"revoke": {"chat": "1", "id": "a"}}`),
+		"redeliver unknown":         script(conv1, `{"redeliver": {"chat": "1", "id": "a"}}`),
+		"redeliver in another chat": script(conv1, `{"conversation": {"id": "2", "participants": [{"address": "+15550100022"}]}}`, `{"message": {"chat": "1", "id": "a", "from_me": true, "text": "x"}}`, `{"redeliver": {"chat": "2", "id": "a"}}`),
+		"bad fetch":                 script(conv1, `{"message": {"chat": "1", "id": "a", "from_me": true, "attachment": {"mime_type": "image/png", "data_base64": "AQID", "fetch": "slow"}}}`),
+		"ts not a time":             script(conv1, `{"message": {"chat": "1", "id": "a", "from_me": true, "text": "x", "ts": "yesterday"}}`),
+		"zero ts":                   script(conv1, `{"message": {"chat": "1", "id": "a", "from_me": true, "text": "x", "ts": "0001-01-01T00:00:00Z"}}`),
+		"edit ts before 1970":       script(conv1, `{"message": {"chat": "1", "id": "a", "from_me": true, "text": "x"}}`, `{"edit": {"chat": "1", "id": "a", "text": "y", "ts": "1969-12-31T23:59:59Z"}}`),
+		"zero revoke ts":            script(conv1, `{"message": {"chat": "1", "id": "a", "from_me": true, "text": "x"}}`, `{"revoke": {"chat": "1", "id": "a", "ts": "0001-01-01T00:00:00Z"}}`),
 	}
 	for name, src := range tests {
 		t.Run(name, func(t *testing.T) {

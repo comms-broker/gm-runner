@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/comms-broker/gm-runner/internal/engine"
 )
@@ -49,6 +50,12 @@ const (
 	PhoneReachable     = "reachable"
 )
 
+const (
+	FetchCorrupt     = "corrupt"
+	FetchGone        = "gone"
+	FetchUnavailable = "unavailable"
+)
+
 var ErrInvalidScript = errors.New("fake: invalid script")
 
 //go:embed default.json
@@ -62,6 +69,7 @@ type Script struct {
 	Pair            *PairScript `json:"pair,omitempty"`
 	QRRefreshes     int         `json:"qr_refreshes,omitempty"`
 	ConnectFailures int         `json:"connect_failures,omitempty"`
+	NewerVersion    bool        `json:"newer_version,omitempty"`
 	Send            *SendScript `json:"send,omitempty"`
 	Steps           []Step      `json:"steps"`
 }
@@ -82,6 +90,7 @@ type Step struct {
 	Message      *MessageStep      `json:"message,omitempty"`
 	Edit         *EditStep         `json:"edit,omitempty"`
 	Revoke       *RevokeStep       `json:"revoke,omitempty"`
+	Redeliver    *RedeliverStep    `json:"redeliver,omitempty"`
 	Disconnect   *struct{}         `json:"disconnect,omitempty"`
 	Stop         string            `json:"stop,omitempty"`
 	Phone        string            `json:"phone,omitempty"`
@@ -109,6 +118,7 @@ type MessageStep struct {
 	SendID     string          `json:"send_id,omitempty"`
 	Text       string          `json:"text,omitempty"`
 	ReplyTo    string          `json:"reply_to,omitempty"`
+	TS         *time.Time      `json:"ts,omitempty"`
 	Attachment *AttachmentStep `json:"attachment,omitempty"`
 }
 
@@ -116,15 +126,23 @@ type AttachmentStep struct {
 	MimeType   string `json:"mime_type"`
 	Name       string `json:"name,omitempty"`
 	DataBase64 string `json:"data_base64"`
+	Fetch      string `json:"fetch,omitempty"`
 }
 
 type EditStep struct {
-	Chat string `json:"chat"`
-	ID   string `json:"id"`
-	Text string `json:"text"`
+	Chat string     `json:"chat"`
+	ID   string     `json:"id"`
+	Text string     `json:"text"`
+	TS   *time.Time `json:"ts,omitempty"`
 }
 
 type RevokeStep struct {
+	Chat string     `json:"chat"`
+	ID   string     `json:"id"`
+	TS   *time.Time `json:"ts,omitempty"`
+}
+
+type RedeliverStep struct {
 	Chat string `json:"chat"`
 	ID   string `json:"id"`
 }
@@ -263,13 +281,13 @@ func (s *SendScript) validate() error {
 
 func (s *Step) validate(st *scriptState) error {
 	set := 0
-	for _, present := range []bool{s.Conversation != nil, s.Message != nil, s.Edit != nil, s.Revoke != nil, s.Disconnect != nil, s.Stop != "", s.Phone != "", s.WaitMS != nil} {
+	for _, present := range []bool{s.Conversation != nil, s.Message != nil, s.Edit != nil, s.Revoke != nil, s.Redeliver != nil, s.Disconnect != nil, s.Stop != "", s.Phone != "", s.WaitMS != nil} {
 		if present {
 			set++
 		}
 	}
 	if set != 1 {
-		return fmt.Errorf("a step needs exactly one of conversation, message, edit, revoke, disconnect, stop, phone, wait_ms, has %d", set)
+		return fmt.Errorf("a step needs exactly one of conversation, message, edit, revoke, redeliver, disconnect, stop, phone, wait_ms, has %d", set)
 	}
 	switch {
 	case s.Conversation != nil:
@@ -283,8 +301,14 @@ func (s *Step) validate(st *scriptState) error {
 		if strings.TrimSpace(s.Edit.Text) == "" {
 			return errors.New("edit.text is required")
 		}
+		return validTS(s.Edit.TS)
 	case s.Revoke != nil:
-		return knownMessage(st, s.Revoke.Chat, s.Revoke.ID)
+		if err := knownMessage(st, s.Revoke.Chat, s.Revoke.ID); err != nil {
+			return err
+		}
+		return validTS(s.Revoke.TS)
+	case s.Redeliver != nil:
+		return knownMessage(st, s.Redeliver.Chat, s.Redeliver.ID)
 	case s.Stop != "":
 		switch s.Stop {
 		case StopReplaced, StopLoggedOut, StopConnectFailure, StopOutdated:
@@ -299,6 +323,13 @@ func (s *Step) validate(st *scriptState) error {
 		if *s.WaitMS < 1 || *s.WaitMS > maxDelayMS {
 			return fmt.Errorf("wait_ms must be between 1 and %d", maxDelayMS)
 		}
+	}
+	return nil
+}
+
+func validTS(ts *time.Time) error {
+	if ts != nil && (ts.IsZero() || ts.Year() < 1970 || ts.Year() > 9999) {
+		return errors.New("ts must be a time between 1970 and 9999")
 	}
 	return nil
 }
@@ -380,6 +411,9 @@ func (m *MessageStep) validate(st *scriptState) error {
 			return err
 		}
 	}
+	if err := validTS(m.TS); err != nil {
+		return err
+	}
 	st.messages[m.ID] = m.Chat
 	return nil
 }
@@ -404,6 +438,11 @@ func (a *AttachmentStep) validate() error {
 	data, err := base64.StdEncoding.DecodeString(a.DataBase64)
 	if err != nil || len(data) == 0 || len(data) > maxAttachmentBytes {
 		return fmt.Errorf("attachment.data_base64 must be standard base64 of 1 to %d bytes", maxAttachmentBytes)
+	}
+	switch a.Fetch {
+	case "", FetchCorrupt, FetchGone, FetchUnavailable:
+	default:
+		return fmt.Errorf("attachment.fetch %q is not one of corrupt, gone, unavailable", a.Fetch)
 	}
 	return nil
 }

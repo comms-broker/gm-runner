@@ -54,7 +54,7 @@ Configuration is the environment only. Variables the runner does not know are ig
 
 ## The fake
 
-With `CB_ENGINE=fake` the runner uses a scripted stand-in for Google Messages. It makes no network calls. `CB_FAKE_SCRIPT` is a file path or inline JSON; without it the built-in script (`internal/fake/default.json`) plays. The fake's session is stored like a real one, so a paired fake comes back paired after a restart.
+With `CB_ENGINE=fake` the runner uses a scripted stand-in for Google Messages. It makes no network calls. `CB_FAKE_SCRIPT` is a file path or inline JSON; without it the built-in script (`internal/fake/default.json`) plays. The fake's session is stored like a real one, so a paired fake comes back paired after a restart. The session also holds the position in the script: every step that is played and taken moves it, and a restarted fake with the same steps resumes after the last step taken instead of playing the script again. A script with other steps starts from its first step.
 
 A script has optional settings and a list of steps that play one by one, `interval_ms` apart (default 20), on each connection:
 
@@ -75,7 +75,7 @@ A script has optional settings and a list of steps that play one by one, `interv
 }
 ```
 
-Settings: `account` (the phone's number, E.164 with `+`; default `CB_EXPECTED_NUMBER`), `paired` (start paired without a stored session), `numbers_unknown`, `interval_ms`, `pair` (`outcome` `success` or `timeout`, `delay_ms`), `qr_refreshes`, `connect_failures`, `send` (`outcome` `sent`, `rejected` with a `code`, `unknown`, `recipient_unavailable` or `not_connected`; `delay_ms`). Steps: `conversation`, `message` (with `from`, or `from_me`, `reply_to`, `send_id` and one `attachment` with `mime_type`, `name` and `data_base64`), `edit`, `revoke`, `disconnect`, `stop` (`replaced`, `logged_out`, `connect_failure`, `outdated`), `phone` (`unreachable`, `reachable`) and `wait_ms`. A script with an `account` other than `CB_EXPECTED_NUMBER` tests the owner check.
+Settings: `account` (the phone's number, E.164 with `+`; default `CB_EXPECTED_NUMBER`), `paired` (start paired without a stored session), `numbers_unknown`, `interval_ms`, `pair` (`outcome` `success` or `timeout`, `delay_ms`), `qr_refreshes`, `connect_failures`, `newer_version` (after a `stop: "outdated"` the fake refuses to connect as outdated unless this is set, which stands for a newer protocol version being available to the reconnect), `send` (`outcome` `sent`, `rejected` with a `code`, `unknown`, `recipient_unavailable` or `not_connected`; `delay_ms`). Steps: `conversation`, `message` (with `from`, or `from_me`, `reply_to`, `send_id`, `ts` (RFC 3339; default the time it plays) and one `attachment` with `mime_type`, `name`, `data_base64` and `fetch`: empty for an intact download, `corrupt` (the download fails its integrity check halfway, `DATA_LOSS`), `gone` (`NOT_FOUND`) or `unavailable` (`UNAVAILABLE`)), `edit` and `revoke` (both with an optional `ts`), `redeliver` (`chat` and `id` of an earlier message, delivered again on purpose), `disconnect`, `stop` (`replaced`, `logged_out`, `connect_failure`, `outdated`), `phone` (`unreachable`, `reachable`) and `wait_ms`. A script with an `account` other than `CB_EXPECTED_NUMBER` tests the owner check.
 
 ## Pairing
 

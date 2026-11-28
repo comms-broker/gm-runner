@@ -3,6 +3,7 @@ package fake_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"testing"
 	"time"
@@ -195,7 +196,7 @@ func TestEndToEndStops(t *testing.T) {
 		{fake.StopLoggedOut, engine.ReasonLoggedOut, false},
 	} {
 		t.Run(tt.stop, func(t *testing.T) {
-			src := `{"paired": true, "steps": [` + conv1 + `, {"stop": "` + tt.stop + `"}, {"message": {"chat": "1", "id": "a", "from": "+15550100021", "text": "after"}}]}`
+			src := `{"paired": true, "newer_version": true, "steps": [` + conv1 + `, {"stop": "` + tt.stop + `"}, {"message": {"chat": "1", "id": "a", "from": "+15550100021", "text": "after"}}]}`
 			r := newRig(t, mustScript(t, src))
 			r.wait(engine.StateDisconnected, tt.reason, tt.paired)
 			r.clock.Advance(time.Hour)
@@ -221,6 +222,20 @@ func TestEndToEndStops(t *testing.T) {
 				t.Fatalf("after the explicit reconnect: %+v", events)
 			}
 		})
+	}
+}
+
+func TestEndToEndOutdatedWithoutANewerVersionStaysOutdated(t *testing.T) {
+	src := `{"paired": true, "steps": [` + conv1 + `, {"stop": "outdated"}, {"message": {"chat": "1", "id": "a", "from": "+15550100021", "text": "after"}}]}`
+	r := newRig(t, mustScript(t, src))
+	r.wait(engine.StateDisconnected, engine.ReasonOutdated, true)
+	if err := r.e.Reconnect(); err != nil {
+		t.Fatal(err)
+	}
+	r.wait(engine.StateDisconnected, engine.ReasonOutdated, true)
+	time.Sleep(20 * time.Millisecond)
+	if got := r.sink.data(); len(got) != 1 {
+		t.Fatalf("an outdated client connected and played %+v", got)
 	}
 }
 
@@ -282,13 +297,14 @@ func TestEndToEndSessionSurvivesARestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.wait(engine.StateConnected, "", true)
-	r.waitData(1)
+	r.waitData(3)
+	r.e.Stop()
+	r.client.Disconnect()
+	taken := r.sink.data()
 	sess, err := r.client.Session()
 	if err != nil || sess == nil {
 		t.Fatalf("Session = %q, %v", sess, err)
 	}
-	r.e.Stop()
-	r.client.Disconnect()
 	client, err := fake.New(fast(fake.DefaultScript()), fake.Options{Owner: owner, Session: sess})
 	if err != nil {
 		t.Fatal(err)
@@ -310,7 +326,46 @@ func TestEndToEndSessionSurvivesARestart(t *testing.T) {
 	if st := e.Status(); st.Identity != owner {
 		t.Fatalf("status after the restart = %+v", st)
 	}
-	sink.waitData(t, 15)
+	resumed := sink.waitData(t, 15-len(taken))
+	time.Sleep(50 * time.Millisecond)
+	if got := sink.data(); len(got) != 15-len(taken) {
+		t.Fatalf("after %d events taken before the restart, %d were played after it, want %d", len(taken), len(got), 15-len(taken))
+	}
+	if fmt.Sprintf("%+v", resumed[0]) == fmt.Sprintf("%+v", taken[len(taken)-1]) {
+		t.Fatalf("the last event taken before the restart was played again: %+v", resumed[0])
+	}
+}
+
+func TestEndToEndOtherStepsRestartTheScript(t *testing.T) {
+	src := `{"paired": true, "steps": [` + conv1 + `, {"message": {"chat": "1", "id": "a", "from": "+15550100021", "text": "first"}}]}`
+	r := newRig(t, mustScript(t, src))
+	r.waitData(2)
+	r.e.Stop()
+	r.client.Disconnect()
+	sess, err := r.client.Session()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := `{"steps": [` + conv1 + `, {"message": {"chat": "1", "id": "b", "from": "+15550100021", "text": "second"}}]}`
+	client, err := fake.New(fast(mustScript(t, other)), fake.Options{Owner: owner, Session: sess})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := &collector{}
+	e, err := engine.New(engine.Options{Client: client, Owner: owner, Sink: sink.handle, Clock: enginetest.NewClock()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		e.Stop()
+		client.Disconnect()
+	})
+	if err := e.Start(context.Background(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if events := sink.waitData(t, 2); events[1].(engine.Message).ID != "b" {
+		t.Fatalf("a script with other steps did not start from its first step: %+v", events)
+	}
 }
 
 func TestEndToEndEchoOfASendCarriesTheWireID(t *testing.T) {
