@@ -137,7 +137,7 @@ type runner struct {
 }
 
 func run(ctx context.Context, cfg config.Config, stdout io.Writer, d deps) (err error) {
-	r := &runner{cfg: cfg, deps: d, log: logx.New(stdout, cfg.LogLevel()), reg: metrics.NewRegistry(), info: buildinfo.Read(), fence: &fence{}}
+	r := &runner{cfg: cfg, deps: d, log: logx.New(stdout, cfg.LogLevel()), reg: metrics.NewRegistry(), info: buildinfo.Read(), fence: newFence()}
 	safego.Install(r.log, r.reg)
 	if d.getenv("GOMEMLIMIT") == "" {
 		debug.SetMemoryLimit(MemoryLimit)
@@ -535,7 +535,7 @@ func (r *runner) restoreBudget(ctx context.Context) error {
 			if err := r.fence.check(); err != nil {
 				return err
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), persistTimeout)
+			ctx, cancel := context.WithTimeout(r.fence.ctx, persistTimeout)
 			defer cancel()
 			return state.Put(ctx, stateSendBudget, s)
 		},
@@ -572,6 +572,7 @@ func (r *runner) serve(ctx context.Context, c *cleanup, l *lease) error {
 		Links:    links.New(directChats{chats: r.kv.DirectChats(), fence: r.fence}),
 		Metrics:  newInboxMetrics(r.reg, r.log),
 		Timeout:  InboxTimeout,
+		Context:  r.fence.ctx,
 	})
 	if err != nil {
 		return fmt.Errorf("app: inbox writer: %w", err)
@@ -587,7 +588,13 @@ func (r *runner) serve(ctx context.Context, c *cleanup, l *lease) error {
 	c.push(eng.Stop)
 	keepCtx, stopKeep := context.WithCancel(context.Background())
 	lost := make(chan error, 1)
-	safego.Go("app.lease", func() { lost <- l.keep(keepCtx) })
+	safego.Go("app.lease", func() {
+		err := l.keep(keepCtx)
+		if err != nil {
+			r.fence.close()
+		}
+		lost <- err
+	})
 	c.push(func() {
 		stopKeep()
 		if err := <-lost; err != nil {
@@ -647,19 +654,29 @@ func (r *runner) drain(eng *engine.Engine, saver *sessionSaver, l *lease, stopKe
 		r.log.Warn("events still in flight at the drain deadline", slog.String("event", "drain_timeout"), slog.Int("pending", eng.Pending()))
 	}
 	r.grpc.Shutdown(ctx)
-	if clean {
+	var leaseErr error
+	keeperDone := false
+	select {
+	case leaseErr = <-lost:
+		keeperDone = true
+	default:
+	}
+	if clean && leaseErr == nil {
 		if err := saver.save(ctx, false); err != nil {
 			clean = false
 			r.log.Error("session not saved at drain", slog.String("event", "session_save_failed"), slog.String("error", err.Error()))
 		}
 	}
 	stopKeep()
-	if err := <-lost; err != nil {
-		clean = false
-		r.log.Error("the lease ended during the drain", slog.String("event", "lease_lost"), slog.String("error", err.Error()))
+	if !keeperDone {
+		leaseErr = <-lost
 	}
 	lost <- nil
 	r.fence.close()
+	if leaseErr != nil {
+		clean = false
+		r.log.Error("the lease ended during the drain", slog.String("event", "lease_lost"), slog.String("error", leaseErr.Error()))
+	}
 	if clean {
 		if err := l.release(ctx); err != nil {
 			r.log.Warn("lease not released", slog.String("event", "lease_release_failed"), slog.String("error", err.Error()))
@@ -671,5 +688,5 @@ func (r *runner) drain(eng *engine.Engine, saver *sessionSaver, l *lease, stopKe
 	r.stopBacklog()
 	r.store.Close()
 	r.log.Info("drained", slog.String("event", "drained"), slog.Bool("clean", clean), slog.Duration("took", r.deps.now().Sub(started)))
-	return nil
+	return leaseErr
 }

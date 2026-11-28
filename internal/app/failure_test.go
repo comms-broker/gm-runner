@@ -298,3 +298,53 @@ func TestLogRedactKeyTagsIDs(t *testing.T) {
 		t.Fatalf("tag after a start %q, want %q under the log-redact subkey", got, want)
 	}
 }
+
+func (e *env) stallInbox() {
+	e.t.Helper()
+	e.exec(fmt.Sprintf("ALTER ROLE %q CONNECTION LIMIT 0", e.acct.Role))
+	e.t.Cleanup(func() { e.exec(fmt.Sprintf("ALTER ROLE %q CONNECTION LIMIT 4", e.acct.Role)) })
+	if killed := e.count("SELECT count(*) FROM (SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1 AND application_name = 'gm-runner-inbox') k", e.acct.Role); killed != 1 {
+		e.t.Fatalf("terminated %d inbox connections", killed)
+	}
+}
+
+func TestLeaseStolenDuringTheDrainWritesNothingAndFails(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	steps := []any{conversation("1001", false, true, alice)}
+	for i := range 400 {
+		steps = append(steps, message("1001", fmt.Sprintf("m-%d", i), alice, "text"))
+	}
+	script := pairedScript(steps...)
+	script["interval_ms"] = 25
+	e.script(script)
+	clock := enginetest.NewClock()
+	in := e.startWith(func(d *deps) { d.clock = clock })
+	in.ready()
+	in.waitState(runnerv1.EngineState_ENGINE_STATE_CONNECTED, 0)
+	eventually(t, "rows to flow", func() bool { return len(e.inbox()) >= 5 })
+	e.stallInbox()
+	time.Sleep(300 * time.Millisecond)
+	rows, devices := len(e.inbox()), e.deviceRows()
+	in.cancel()
+	eventually(t, "the drain to start", func() bool { return in.logLines("drain") > 0 })
+	thief := strings.Repeat("f", 32)
+	e.exec("UPDATE runner_leases SET instance = $1, epoch = epoch + 1, renewed_at = clock_timestamp() WHERE account_id = $2", thief, e.acct.AccountID)
+	clock.WaitTimer(t, LeaseEvery)
+	clock.Advance(LeaseEvery)
+	err := in.wait()
+	e.exec(fmt.Sprintf("ALTER ROLE %q CONNECTION LIMIT 4", e.acct.Role))
+	if !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("Run = %v, want ErrLeaseLost\n%s", err, in.logs())
+	}
+	time.Sleep(500 * time.Millisecond)
+	if got := len(e.inbox()); got != rows {
+		t.Fatalf("inbox rows %d at the drain, %d after the lease was lost", rows, got)
+	}
+	if e.deviceRows() != devices || in.logLines("session_saved") != 0 {
+		t.Fatalf("the device store was written after the lease was lost\n%s", in.logs())
+	}
+	if e.count("SELECT count(*) FROM runner_leases WHERE account_id = $1 AND instance = $2", e.acct.AccountID, thief) != 1 {
+		t.Fatal("the loser released the thief's lease")
+	}
+}

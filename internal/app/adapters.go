@@ -21,7 +21,16 @@ import (
 
 var errFenced = errors.New("app: writes are fenced off after the lease ended")
 
-type fence struct{ closed atomic.Bool }
+type fence struct {
+	closed atomic.Bool
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func newFence() *fence {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &fence{ctx: ctx, cancel: cancel}
+}
 
 func (f *fence) check() error {
 	if f.closed.Load() {
@@ -30,7 +39,10 @@ func (f *fence) check() error {
 	return nil
 }
 
-func (f *fence) close() { f.closed.Store(true) }
+func (f *fence) close() {
+	f.closed.Store(true)
+	f.cancel()
+}
 
 type inboxAppender struct {
 	store *store.Store

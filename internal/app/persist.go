@@ -36,7 +36,7 @@ type sessionSaver struct {
 }
 
 func (s *sessionSaver) SessionChanged() {
-	if err := s.save(context.Background(), true); err != nil {
+	if err := s.save(s.fence.ctx, true); err != nil {
 		s.log.Error("saving the session failed", slog.String("event", "session_save_failed"), slog.String("error", err.Error()))
 	}
 }
