@@ -1,6 +1,9 @@
 package gm
 
-import "sync"
+import (
+	"slices"
+	"sync"
+)
 
 type boundedMap[V any] struct {
 	mu    sync.Mutex
@@ -44,4 +47,22 @@ func (m *boundedMap[V]) len() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return len(m.items)
+}
+
+func (m *boundedMap[V]) delete(k string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.items[k]; !ok {
+		return
+	}
+	delete(m.items, k)
+	if i := slices.Index(m.order, k); i >= 0 {
+		m.order = slices.Delete(m.order, i, i+1)
+	}
+}
+
+func (m *boundedMap[V]) keys() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.order)
 }

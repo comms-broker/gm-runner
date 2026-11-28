@@ -37,8 +37,21 @@ libgm:
   that client. Verified against real libgm code in `internal/gm/client_test.go`.
 - Relied on, not guaranteed by libgm: Google redelivers unacknowledged payloads on a later
   long poll (libgm marks such replays with the startup ack count and `IsOld`; the adapter
-  forwards them with `Redelivered`). Delivery is at least once; the inbox must deduplicate by
-  chat and message id.
+  forwards them with `Redelivered`). For messages, edits and deletions delivery is at least
+  once; the inbox must deduplicate by chat and message id.
+- Conversation metadata is not redelivered: libgm's `handleUpdatesEvent` drops every
+  `IsOld` conversation event without calling the handler (and acks it), and it drops `IsOld`
+  user alerts too. A refused `Conversation` (an inbox failure, or any conversation while the
+  owner check is pending, which covers every conversation event of the first connection
+  after a QR pairing) is therefore lost from the event stream. The adapter compensates: it
+  remembers the ids of refused conversations (at most 256, oldest dropped first) and, after
+  the next connection opens, fetches each with `GetConversation` and delivers the result
+  like a live event; an id is forgotten once a delivery is taken or the phone does not know
+  the conversation. The guarantee for metadata is therefore at least once *for the latest
+  state* of a conversation the runner has seen refused, as long as the phone answers within
+  30 seconds per conversation on some later connection and no more than 256 are pending;
+  intermediate states are not reproduced, and refused conversations are forgotten across a
+  process restart.
 - Not achievable: payloads libgm cannot decrypt or decode are acknowledged without ever
   reaching the handler; status-only updates and duplicates libgm drops in its 8-entry dedup
   ring are acknowledged too. Acks queued for events that *were* taken are lost when a

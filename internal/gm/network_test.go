@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"sync"
 	"testing"
+	"time"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/crypto"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
@@ -145,5 +146,79 @@ func TestLogoutThroughLibgm(t *testing.T) {
 		if (err != nil) != tt.failed || c.Paired() == tt.wiped || (changed == 1) != tt.wiped {
 			t.Fatalf("HTTP %d: Logout = %v, paired %v, %d session changes", tt.code, err, c.Paired(), changed)
 		}
+	}
+}
+
+func TestRefusedConversationIsFetchedOnTheNextConnection(t *testing.T) {
+	google := newFakeGoogle()
+	asked := make(chan string, 4)
+	google.answers = map[gmproto.ActionType]func([]byte) proto.Message{
+		gmproto.ActionType_GET_CONVERSATION: func(b []byte) proto.Message {
+			var req gmproto.GetConversationRequest
+			_ = proto.Unmarshal(b, &req)
+			asked <- req.GetConversationID()
+			return &gmproto.GetConversationResponse{Conversation: directRCS()}
+		},
+	}
+	c := connected(t, google)
+	var mu sync.Mutex
+	accept := false
+	var got []engine.Conversation
+	c.OnEvent(func(ev engine.Event) bool {
+		conv, ok := ev.(engine.Conversation)
+		if !ok {
+			return true
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if accept {
+			got = append(got, conv)
+		}
+		return accept
+	})
+	c.mu.Lock()
+	cn := c.conn
+	c.mu.Unlock()
+	c.dispatch(cn, directRCS())
+	if c.stale.len() != 1 {
+		t.Fatal("a refused conversation was not remembered")
+	}
+	mu.Lock()
+	accept = true
+	mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- c.Connect(ctx, 2) }()
+	stream := <-google.streams
+	if _, err := stream.Write([]byte("[[")); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	select {
+	case id := <-asked:
+		if id != "11" {
+			t.Fatalf("fetched conversation %q", id)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the refused conversation was not fetched")
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		mu.Lock()
+		n := len(got)
+		mu.Unlock()
+		if n == 1 && c.stale.len() == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("delivered %d conversations, %d still stale", n, c.stale.len())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if got[0].Chat != cid(t, "11") {
+		t.Fatalf("delivered %+v", got[0])
 	}
 }

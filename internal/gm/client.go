@@ -24,8 +24,10 @@ const (
 	PairSettleDelay   = 2 * time.Second
 	ConnectTimeout    = 90 * time.Second
 	DatabaseSyncLimit = time.Hour
+	RefetchTimeout    = 30 * time.Second
 	maxFingerprints   = 8192
 	maxConversations  = 2048
+	maxRefetch        = 256
 )
 
 var (
@@ -54,6 +56,8 @@ type Client struct {
 	dbSync   time.Time
 	seen     *boundedMap[seenMessage]
 	convs    *boundedMap[*gmproto.Conversation]
+	stale    *boundedMap[struct{}]
+	delivery sync.Mutex
 }
 
 type connection struct {
@@ -84,7 +88,7 @@ func New(o Options) (*Client, error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	c := &Client{log: log, settings: exhttp.SensibleClientSettings, seen: newBoundedMap[seenMessage](maxFingerprints), convs: newBoundedMap[*gmproto.Conversation](maxConversations)}
+	c := &Client{log: log, settings: exhttp.SensibleClientSettings, seen: newBoundedMap[seenMessage](maxFingerprints), convs: newBoundedMap[*gmproto.Conversation](maxConversations), stale: newBoundedMap[struct{}](maxRefetch)}
 	c.base = o.Transport
 	if c.base == nil {
 		c.base = c.settings.Configure(&http.Transport{})
@@ -209,8 +213,29 @@ func (c *Client) Connect(ctx context.Context, epoch uint64) error {
 	}
 	if err != nil {
 		c.drop(cn)
+		return err
 	}
-	return err
+	safego.Go("gm.refetch", func() { c.refetch(ctx, cn) })
+	return nil
+}
+
+func (c *Client) refetch(ctx context.Context, cn *connection) {
+	for _, id := range c.stale.keys() {
+		if ctx.Err() != nil || !c.current(cn) || cn.gate.isTainted() {
+			return
+		}
+		fctx, cancel := context.WithTimeout(ctx, RefetchTimeout)
+		conv, err := cn.cli.GetConversation(fctx, id)
+		cancel()
+		switch {
+		case err != nil:
+			continue
+		case conv.GetConversationID() != id:
+			c.stale.delete(id)
+			continue
+		}
+		c.onConversation(cn, conv)
+	}
 }
 
 func wait(ctx context.Context, d time.Duration) bool {
@@ -300,6 +325,8 @@ func (c *Client) dispatch(cn *connection, evt any) {
 }
 
 func (c *Client) deliver(cn *connection, ev engine.Event) bool {
+	c.delivery.Lock()
+	defer c.delivery.Unlock()
 	if !c.current(cn) || cn.gate.isTainted() {
 		cn.gate.taint()
 		return false
@@ -314,8 +341,13 @@ func (c *Client) deliver(cn *connection, ev engine.Event) bool {
 func (c *Client) onConversation(cn *connection, conv *gmproto.Conversation) {
 	c.convs.put(conv.GetConversationID(), conv)
 	c.learn(cn, selfNumbersFromConversation(conv), false)
-	if ev, ok := convertConversation(conv); ok {
-		c.deliver(cn, ev)
+	ev, ok := convertConversation(conv)
+	switch {
+	case !ok:
+	case c.deliver(cn, ev):
+		c.stale.delete(conv.GetConversationID())
+	default:
+		c.stale.put(conv.GetConversationID(), struct{}{})
 	}
 }
 
@@ -389,6 +421,7 @@ func (c *Client) commit(ctx context.Context, p *pairing, auth *libgm.AuthData) {
 		c.auth, c.numbers, c.pair, c.pairedAt, c.dbSync = auth, nil, nil, time.Now(), time.Time{}
 		c.seen.reset()
 		c.convs.reset()
+		c.stale.reset()
 	}
 	c.mu.Unlock()
 	p.poll.close()
@@ -528,6 +561,7 @@ func (c *Client) Wipe() {
 	c.auth, c.numbers, c.dbSync = nil, nil, time.Time{}
 	c.seen.reset()
 	c.convs.reset()
+	c.stale.reset()
 	c.mu.Unlock()
 	if had {
 		c.emit(engine.SessionChanged{})
