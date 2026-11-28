@@ -199,10 +199,17 @@ func testMedia(t *testing.T, w *world) {
 	a, r, sc := w.paired(t, Plan{Steps: []Step{{Media: true}, {MediaFailures: true}}}, startOptions{})
 	a.waitRows(t, waitDefault, len(sc.Inbox))
 	m := a.mediaMessage(t)
+	answered := map[codes.Code]bool{}
 	for _, row := range a.envelopes(t) {
 		if want, ok := sc.Fetches[row.env.GetMessage().GetId()]; ok {
 			_, err := r.fetch(r.Client, fetchRequest(row.env.GetMessage()))
 			wantCode(t, "FetchMedia of "+row.env.GetMessage().GetId(), err, want)
+			answered[want] = true
+		}
+	}
+	for _, c := range []codes.Code{codes.NotFound, codes.Unavailable, codes.DataLoss} {
+		if !answered[c] {
+			t.Errorf("the profile's media failures fetch no attachment that answers %v", c)
 		}
 	}
 	req := fetchRequest(m)

@@ -25,6 +25,9 @@ const (
 	leaseSlack    = 2 * time.Second
 	restartLimit  = 10 * time.Second
 	leaseExit     = 10 * time.Second
+	dialPoll      = 10 * time.Millisecond
+
+	connectAttempts = "commsbroker_runner_connect_attempts_total"
 )
 
 func (a *Account) eventsSince(t testing.TB, since time.Time) []event {
@@ -78,28 +81,48 @@ func testReconnectBackoff(t *testing.T, w *world) {
 		r.stop()
 		sc := w.p.Script(Plan{ConnectFailures: 2, Steps: []Step{{Messages: 3}}})
 		again := a.start(t, sc, startOptions{})
+		dials := again.dials(connectTimeout, 3)
 		again.waitConnected(connectTimeout)
 		a.waitRows(t, waitDefault, len(sc.Inbox))
 		checkEnvelopes(t, a.envelopes(t), sc.Inbox)
-		evs := a.eventsSince(t, again.started)
-		s := states(evs)
-		first := slices.Index(s, "connecting")
-		last := slices.Index(s, "connected")
-		if first < 0 || last < first {
-			t.Fatalf("states after the restart %v, want connecting before connected", s)
+		if n := again.metrics()[connectAttempts]; n != 3 {
+			t.Errorf("%s = %v after two failed connects and the third, want 3", connectAttempts, n)
 		}
-		var marks []time.Time
-		for _, e := range evs[first : last+1] {
-			marks = append(marks, e.GetTime().AsTime())
-		}
-		t.Logf("states after the restart: %v", s)
-		if len(marks) >= 5 {
-			within(t, "the first retry", marks[2].Sub(marks[1]), time.Second, 2*time.Second)
-			within(t, "the second retry", marks[4].Sub(marks[3]), 2*time.Second, 4*time.Second)
-			return
-		}
-		within(t, "two failed connects and the third (2 s then 4 s windows)", marks[len(marks)-1].Sub(marks[0]), 3*time.Second, 6*time.Second)
+		between(t, "the first retry", dials[0], dials[1], time.Second, 2*time.Second)
+		between(t, "the second retry", dials[1], dials[2], 2*time.Second, 4*time.Second)
 	})
+}
+
+type dial struct{ after, seen time.Time }
+
+func (r *Runner) dials(timeout time.Duration, n int) []dial {
+	r.t.Helper()
+	out := make([]dial, 0, n)
+	last := r.started
+	deadline := time.Now().Add(timeout)
+	for len(out) < n {
+		polled := time.Now()
+		count := int(r.metrics()[connectAttempts])
+		seen := time.Now()
+		for len(out) < min(count, n) {
+			out = append(out, dial{after: last, seen: seen})
+		}
+		last = polled
+		if seen.After(deadline) {
+			r.t.Fatalf("%s reached %d of %d within %s", connectAttempts, len(out), n, timeout)
+		}
+		time.Sleep(dialPoll)
+	}
+	return out
+}
+
+func between(t testing.TB, what string, from, to dial, lo, hi time.Duration) {
+	t.Helper()
+	shortest, longest := to.after.Sub(from.seen), to.seen.Sub(from.after)
+	t.Logf("%s: between %s and %s", what, shortest, longest)
+	if longest < lo || shortest > hi+jitterSlack {
+		t.Errorf("%s took between %s and %s, want %s to %s", what, shortest, longest, lo, hi)
+	}
 }
 
 func testStops(t *testing.T, w *world) {
