@@ -2,10 +2,8 @@ package rpc
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"log/slog"
-	"math/big"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -26,9 +24,6 @@ const (
 	MaxSendText     = 65536
 	sendIDPrefix    = "snd_"
 	sendIDHexDigits = 16
-	wireIDPrefix    = "tmp_"
-	wireIDDigits    = 12
-	wireIDDomain    = "commsbroker/send-id/v1"
 	maxQuoteIDLen   = 128
 )
 
@@ -42,18 +37,6 @@ const (
 	OutcomeInvalid              = "invalid"
 	OutcomeBudgetExhausted      = "budget_exhausted"
 )
-
-func WireID(sendID string) string {
-	h := sha256.New()
-	h.Write([]byte(wireIDDomain))
-	h.Write([]byte{0})
-	h.Write([]byte(sendID))
-	digits := new(big.Int).SetBytes(h.Sum(nil)).String()
-	if len(digits) < wireIDDigits {
-		digits = strings.Repeat("0", wireIDDigits-len(digits)) + digits
-	}
-	return wireIDPrefix + digits[:wireIDDigits]
-}
 
 func ValidSendID(s string) bool {
 	hex, ok := strings.CutPrefix(s, sendIDPrefix)
@@ -154,7 +137,7 @@ func (s *service) sendRequest(req *runnerv1.SendRequest) (engine.SendRequest, er
 	if strings.TrimSpace(text) == "" || len(text) > MaxSendText || !utf8.ValidString(text) {
 		return engine.SendRequest{}, status.Error(codes.InvalidArgument, "text must be non-empty valid UTF-8 of at most 65536 bytes")
 	}
-	out := engine.SendRequest{ID: WireID(req.GetSendId()), Chat: chat, Text: text}
+	out := engine.SendRequest{ID: engine.WireID(req.GetSendId()), Chat: chat, Text: text}
 	if q := req.GetQuote(); q != nil {
 		if !validQuoteID(q.GetMessageId()) {
 			return engine.SendRequest{}, status.Error(codes.InvalidArgument, "quote.message_id is invalid")

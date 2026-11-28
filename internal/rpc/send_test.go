@@ -3,9 +3,7 @@ package rpc_test
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -26,30 +24,6 @@ const (
 	testChat   = "gm:conv-42"
 	testSender = "gm:+15550100001"
 )
-
-func TestWireIDMatchesTheContractVectors(t *testing.T) {
-	raw, err := os.ReadFile("../../proto/testdata/seal_vectors.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var v struct {
-		WireIDs []struct {
-			SendID string `json:"send_id"`
-			GM     string `json:"gm"`
-		} `json:"wire_ids"`
-	}
-	if err := json.Unmarshal(raw, &v); err != nil {
-		t.Fatal(err)
-	}
-	if len(v.WireIDs) == 0 {
-		t.Fatal("no wire id vectors")
-	}
-	for _, vec := range v.WireIDs {
-		if got := rpc.WireID(vec.SendID); got != vec.GM {
-			t.Errorf("WireID(%s) = %s, want %s", vec.SendID, got, vec.GM)
-		}
-	}
-}
 
 func TestValidSendID(t *testing.T) {
 	for s, want := range map[string]bool{
