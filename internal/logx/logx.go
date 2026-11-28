@@ -2,18 +2,25 @@
 package logx
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"log/slog"
 	"reflect"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"unicode/utf8"
 )
 
 const (
 	maxValueBytes = 512
 	redactedID    = "gm:[redacted]"
+	redactedRaw   = "[redacted]"
+	idPrefix      = "gm:"
+	tagPrefix     = "#"
+	tagBytes      = 8
 	redactedPhone = "[phone]"
 	redactedEmail = "[address]"
 )
@@ -23,7 +30,48 @@ var (
 	email       = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
 	phone       = regexp.MustCompile(`\+?\(?\d(?:[\d\s().-]{4,}\d)`)
 	digitRun    = regexp.MustCompile(`\d`)
+	redactKey   atomic.Pointer[[]byte]
 )
+
+func SetRedactKey(key []byte) {
+	if len(key) == 0 {
+		redactKey.Store(nil)
+		return
+	}
+	k := append([]byte(nil), key...)
+	redactKey.Store(&k)
+}
+
+func ID(id string) string {
+	if tag, ok := tagOf(id); ok {
+		return tag
+	}
+	return redactedRaw
+}
+
+func tagOf(id string) (string, bool) {
+	key := redactKey.Load()
+	if key == nil {
+		return "", false
+	}
+	mac := hmac.New(sha256.New, *key)
+	mac.Write([]byte(id))
+	sum := mac.Sum(nil)[:tagBytes]
+	out := make([]byte, 0, len(tagPrefix)+2*tagBytes)
+	out = append(out, tagPrefix...)
+	for _, b := range sum {
+		out = append(out, 'a'+b>>4, 'a'+b&0x0f)
+	}
+	return string(out), true
+}
+
+func redactCanonical(m string) string {
+	id := idPrefix + m[len(idPrefix):]
+	if tag, ok := tagOf(id); ok {
+		return idPrefix + tag
+	}
+	return redactedID
+}
 
 func New(w io.Writer, level slog.Leveler) *slog.Logger {
 	if w == nil {
@@ -42,7 +90,7 @@ func Discard() *slog.Logger {
 
 func Redact(s string) string {
 	s = strings.ToValidUTF8(s, "�")
-	s = canonicalID.ReplaceAllString(s, redactedID)
+	s = canonicalID.ReplaceAllStringFunc(s, redactCanonical)
 	s = email.ReplaceAllString(s, redactedEmail)
 	s = phone.ReplaceAllStringFunc(s, func(m string) string {
 		if len(digitRun.FindAllStringIndex(m, -1)) < 5 {

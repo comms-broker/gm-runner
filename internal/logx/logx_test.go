@@ -112,3 +112,47 @@ func TestNewRejectsNilWriter(t *testing.T) {
 func TestDiscard(t *testing.T) {
 	logx.Discard().Error("nothing")
 }
+
+func TestRedactKeyTagsIdentifiers(t *testing.T) {
+	t.Cleanup(func() { logx.SetRedactKey(nil) })
+	if got := logx.ID("m-1"); got != "[redacted]" {
+		t.Fatalf("ID without a key = %q", got)
+	}
+	logx.SetRedactKey([]byte("first key, 32 bytes long........"))
+	a, b := logx.ID("m-1"), logx.ID("m-2")
+	if a == b || !strings.HasPrefix(a, "#") || len(a) != 17 || strings.Contains(a, "m-1") || strings.ContainsAny(a, "0123456789") {
+		t.Fatalf("ID tags = %q, %q", a, b)
+	}
+	if logx.ID("m-1") != a {
+		t.Fatal("ID is not stable under one key")
+	}
+	chat := logx.Redact("chat gm:12345678 and GM:12345678 then gm:+15550100021")
+	parts := strings.Fields(chat)
+	if len(parts) != 6 || parts[1] != parts[3] || parts[1] == parts[5] || !strings.HasPrefix(parts[1], "gm:#") || strings.Contains(chat, "12345678") || strings.Contains(chat, "[phone]") {
+		t.Fatalf("Redact with a key = %q", chat)
+	}
+	key := []byte("second key, 32 bytes long.......")
+	logx.SetRedactKey(key)
+	key[0] = 'x'
+	if logx.ID("m-1") == a {
+		t.Fatal("changing the key kept the tags")
+	}
+	again := logx.ID("m-1")
+	logx.SetRedactKey([]byte("second key, 32 bytes long......."))
+	if logx.ID("m-1") != again {
+		t.Fatal("the redactor kept a reference to the caller's key")
+	}
+	var buf bytes.Buffer
+	logx.New(&buf, slog.LevelInfo).Info("x", slog.String("chat", "gm:777777"), slog.String("message", logx.ID("raw-id-1")))
+	rec := decode(t, buf.Bytes())
+	if c, _ := rec["chat"].(string); !strings.HasPrefix(c, "gm:#") || strings.Contains(c, "777777") {
+		t.Fatalf("logged chat = %v", rec["chat"])
+	}
+	if m, _ := rec["message"].(string); m != logx.ID("raw-id-1") {
+		t.Fatalf("logged message tag = %v", rec["message"])
+	}
+	logx.SetRedactKey(nil)
+	if got := logx.Redact("gm:777777"); got != "gm:[redacted]" {
+		t.Fatalf("Redact after clearing the key = %q", got)
+	}
+}
