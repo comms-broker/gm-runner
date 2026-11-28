@@ -31,8 +31,12 @@ func goldenEvents(t testing.TB) map[string]engine.Event {
 			{Kind: engine.MediaFile, MimeType: "application/pdf", Size: 9000, Media: doc},
 			{Kind: engine.MediaVideo, MimeType: "video/mp4", Size: 10},
 		}},
-		"other":  engine.Message{Chat: c, ID: "300", Sender: alice, Timestamp: ts, Unsupported: true},
-		"edit":   engine.Edit{Chat: c, ID: "100", Sender: alice, Timestamp: ts, Text: "hello again", Fingerprint: "00112233445566ff"},
+		"other": engine.Message{Chat: c, ID: "300", Sender: alice, Timestamp: ts, Unsupported: true},
+		"edit":  engine.Edit{Chat: c, ID: "100", Sender: alice, Timestamp: ts, Text: "hello again", Fingerprint: "00112233445566ff"},
+		"edit_media": engine.Edit{Chat: c, ID: "200", Sender: alice, Timestamp: ts, Text: "files", Fingerprint: "8899aabbccddeeff", Attachments: []engine.Attachment{
+			{Kind: engine.MediaImage, MimeType: "image/jpeg", Size: 2048, Media: photo},
+			{Kind: engine.MediaFile, MimeType: "application/pdf", Size: 9000, Media: doc},
+		}},
 		"revoke": engine.Revoke{Chat: c, ID: "100", Sender: alice, Timestamp: ts},
 		"group": engine.Conversation{Chat: chat(t, "77"), Group: true, Name: "Team", Participants: []engine.Participant{
 			{ID: me, Self: true}, {ID: alice, Name: "Alice"}, {ID: address(t, "bob@example.org")},

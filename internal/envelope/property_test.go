@@ -105,6 +105,9 @@ func checkEnvelopes(t testing.TB, ev engine.Event, envs []*runnerv1.InboxEnvelop
 	if m, ok := ev.(engine.Message); ok && len(envs) != max(len(m.Attachments), 1) {
 		t.Fatalf("message gave %d envelopes for %d attachments", len(envs), len(m.Attachments))
 	}
+	if e, ok := ev.(engine.Edit); ok && len(envs) != max(len(e.Attachments), 1) {
+		t.Fatalf("edit gave %d envelopes for %d attachments", len(envs), len(e.Attachments))
+	}
 	if !engine.IsData(ev) && envs != nil {
 		t.Fatal("non-data event gave envelopes")
 	}

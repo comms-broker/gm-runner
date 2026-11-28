@@ -38,7 +38,7 @@ func Translate(ev engine.Event) ([]*runnerv1.InboxEnvelope, error) {
 	case engine.Message:
 		return FromMessage(ev)
 	case engine.Edit:
-		return single(FromEdit(ev))
+		return FromEdit(ev, "")
 	case engine.Revoke:
 		return single(FromRevoke(ev))
 	case engine.Conversation:
@@ -68,13 +68,17 @@ func AttachmentID(id string, n int) string {
 	return id + attachmentIDJoin + strconv.Itoa(n)
 }
 
-func EditID(e engine.Edit) string {
+func EditID(e engine.Edit, revision string) string {
 	fp := e.Fingerprint
 	if fp == "" {
 		sum := sha256.Sum256([]byte(e.Subject + "\x00" + e.Text))
 		fp = hex.EncodeToString(sum[:8])
 	}
-	return e.ID + editIDSeparator + fp
+	id := e.ID + editIDSeparator + fp
+	if revision != "" {
+		id += editIDSeparator + revision
+	}
+	return id
 }
 
 func RevokeID(r engine.Revoke) string { return r.ID + revokeIDSuffix }
@@ -117,25 +121,39 @@ func FromMessage(m engine.Message) ([]*runnerv1.InboxEnvelope, error) {
 	return out, nil
 }
 
-func FromEdit(e engine.Edit) (*runnerv1.InboxEnvelope, error) {
+func FromEdit(e engine.Edit, revision string) ([]*runnerv1.InboxEnvelope, error) {
 	if err := check(e.Chat, e.Sender, e.ID); err != nil {
 		return nil, err
 	}
-	id := EditID(e)
+	id := EditID(e, revision)
 	if !utf8.ValidString(id) {
 		return nil, ErrInvalid
 	}
-	return wrapMessage(&runnerv1.Message{
-		Chat:      e.Chat.String(),
-		Id:        id,
-		Sender:    e.Sender.String(),
-		FromMe:    e.FromMe,
-		Timestamp: timestamp(e.Timestamp),
-		Kind:      runnerv1.MessageKind_MESSAGE_KIND_EDIT,
-		Text:      text(e.Subject, e.Text),
-		Target:    target(e.Chat, e.ID, e.FromMe, e.Sender),
-		Origin:    runnerv1.MessageOrigin_MESSAGE_ORIGIN_LIVE,
-	}), nil
+	row := func(n int) *runnerv1.Message {
+		return &runnerv1.Message{
+			Chat:      e.Chat.String(),
+			Id:        AttachmentID(id, n),
+			Sender:    e.Sender.String(),
+			FromMe:    e.FromMe,
+			Timestamp: timestamp(e.Timestamp),
+			Kind:      runnerv1.MessageKind_MESSAGE_KIND_EDIT,
+			Target:    target(e.Chat, AttachmentID(e.ID, n), e.FromMe, e.Sender),
+			Origin:    runnerv1.MessageOrigin_MESSAGE_ORIGIN_LIVE,
+		}
+	}
+	first := row(1)
+	first.Text = text(e.Subject, e.Text)
+	if len(e.Attachments) > 0 {
+		first.Media = mediaInfo(e.Attachments[0])
+	}
+	out := make([]*runnerv1.InboxEnvelope, 0, max(len(e.Attachments), 1))
+	out = append(out, wrapMessage(first))
+	for i := 1; i < len(e.Attachments); i++ {
+		next := row(i + 1)
+		next.Media = mediaInfo(e.Attachments[i])
+		out = append(out, wrapMessage(next))
+	}
+	return out, nil
 }
 
 func FromRevoke(r engine.Revoke) (*runnerv1.InboxEnvelope, error) {

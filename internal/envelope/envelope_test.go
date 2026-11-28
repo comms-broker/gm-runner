@@ -306,13 +306,44 @@ func TestEdit(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := envelope.FromEdit(tt.in)
+			got, err := envelope.FromEdit(tt.in, "")
 			if err != nil {
 				t.Fatal(err)
 			}
-			assertEnvelopes(t, []*runnerv1.InboxEnvelope{got}, []*runnerv1.InboxEnvelope{tt.want})
+			assertEnvelopes(t, got, []*runnerv1.InboxEnvelope{tt.want})
 		})
 	}
+}
+
+func TestEditCarriesResolvedAttachments(t *testing.T) {
+	c := chat(t, "42")
+	alice := phone(t, "+15550100001")
+	photo := media(t, "media-1", "image/jpeg", 2048, engine.MediaImage)
+	doc := media(t, "media-4", "application/pdf", 9000, engine.MediaFile)
+	in := engine.Edit{Chat: c, ID: "100", Sender: alice, Timestamp: ts, Text: "files", Fingerprint: "ab", Attachments: []engine.Attachment{
+		{Kind: engine.MediaImage, MimeType: "image/jpeg", Size: 2048, Media: photo},
+		{Kind: engine.MediaFile, MimeType: "application/pdf", Size: 9000, Media: doc},
+	}}
+	photoD, _ := photo.MarshalBinary()
+	docD, _ := doc.MarshalBinary()
+	got, err := envelope.FromEdit(in, "r1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertEnvelopes(t, got, []*runnerv1.InboxEnvelope{
+		msgEnv(&runnerv1.Message{
+			Chat: "gm:42", Id: "100~ab~r1", Sender: "gm:+15550100001", Timestamp: timestamppb.New(ts),
+			Kind: runnerv1.MessageKind_MESSAGE_KIND_EDIT, Text: "files", Origin: live(),
+			Media:  &runnerv1.MediaInfo{Type: "image/jpeg", Kind: runnerv1.MediaKind_MEDIA_KIND_IMAGE, DeclaredBytes: 2048, Descriptor_: photoD},
+			Target: &runnerv1.MessageKey{Chat: "gm:42", Id: "100", Participant: "gm:+15550100001"},
+		}),
+		msgEnv(&runnerv1.Message{
+			Chat: "gm:42", Id: "100~ab~r1.2", Sender: "gm:+15550100001", Timestamp: timestamppb.New(ts),
+			Kind: runnerv1.MessageKind_MESSAGE_KIND_EDIT, Origin: live(),
+			Media:  &runnerv1.MediaInfo{Type: "application/pdf", Kind: runnerv1.MediaKind_MEDIA_KIND_DOCUMENT, DeclaredBytes: 9000, Descriptor_: docD},
+			Target: &runnerv1.MessageKey{Chat: "gm:42", Id: "100.2", Participant: "gm:+15550100001"},
+		}),
+	})
 }
 
 func TestEditIDIsStableAndDistinct(t *testing.T) {
@@ -322,13 +353,16 @@ func TestEditIDIsStableAndDistinct(t *testing.T) {
 	b := engine.Edit{Chat: c, ID: "100", Sender: alice, Text: "two"}
 	same := a
 	same.Timestamp = ts
-	if envelope.EditID(a) != envelope.EditID(same) {
+	if envelope.EditID(a, "") != envelope.EditID(same, "") || envelope.EditID(a, "r") != envelope.EditID(same, "r") {
 		t.Fatal("edit id is not stable")
 	}
-	if envelope.EditID(a) == envelope.EditID(b) {
+	if envelope.EditID(a, "") == envelope.EditID(b, "") {
 		t.Fatal("different edits share an id")
 	}
-	if envelope.EditID(a) == "100" || envelope.RevokeID(engine.Revoke{ID: "100"}) == "100" {
+	if envelope.EditID(a, "r1") == envelope.EditID(a, "r2") || envelope.EditID(a, "r1") == envelope.EditID(a, "") {
+		t.Fatal("different revisions of one content share an id")
+	}
+	if envelope.EditID(a, "") == "100" || envelope.RevokeID(engine.Revoke{ID: "100"}) == "100" {
 		t.Fatal("an edit or revoke reuses its target's id")
 	}
 }
