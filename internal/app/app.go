@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"runtime/debug"
 	"sync"
@@ -112,6 +113,7 @@ type runner struct {
 	info buildinfo.Info
 
 	store    *store.Store
+	aws      *awsconf.Clients
 	kv       *store.KV
 	inboxKey *seal.Sealer
 	fence    *fence
@@ -206,8 +208,8 @@ func (r *runner) openStore(ctx context.Context, c *cleanup) error {
 	case acct.Sandbox && cfg.Engine() == config.EngineReal:
 		return ErrSandboxReal
 	}
-	clients := r.awsClients()
-	master, err := keys.Unwrap(ctx, kms.New(clients), acct.WrappedKey, cfg.KMSKeyID(), cfg.TenantID(), cfg.AccountID())
+	r.aws = r.newAWSClients(c)
+	master, err := keys.Unwrap(ctx, kms.New(r.aws), acct.WrappedKey, cfg.KMSKeyID(), cfg.TenantID(), cfg.AccountID())
 	if err != nil {
 		return fmt.Errorf("app: unwrap the account key: %w", err)
 	}
@@ -231,19 +233,31 @@ func (r *runner) openStore(ctx context.Context, c *cleanup) error {
 	return nil
 }
 
-func (r *runner) awsClients() *awsconf.Clients {
+func (r *runner) newAWSClients(c *cleanup) *awsconf.Clients {
+	tr := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	}
+	c.push(tr.CloseIdleConnections)
 	endpoint := r.cfg.AWSEndpointURL()
 	return awsconf.New(awsconf.Config{
 		Region:      r.cfg.AWSRegion(),
 		BusName:     r.cfg.EventBus(),
 		Endpoints:   awsconf.Endpoints{EventBridge: endpoint, KMS: endpoint},
 		Credentials: r.deps.credentials,
+		HTTPClient:  &http.Client{Transport: tr, Timeout: 30 * time.Second},
 	})
 }
 
 func (r *runner) startTransports(_ context.Context, c *cleanup) error {
 	cfg := r.cfg
-	r.transport = publisher.New(bus.New(r.awsClients()), publisher.Options{
+	r.transport = publisher.New(bus.New(r.aws), publisher.Options{
 		OnDrop: func(_ string, err error) {
 			r.log.Warn("bus event dropped", slog.String("event", "bus_drop"), slog.String("error_type", fmt.Sprintf("%T", errors.Unwrap(err))))
 		},
