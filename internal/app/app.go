@@ -16,6 +16,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/jackc/pgx/v5/pgconn"
+	"go.opentelemetry.io/otel"
 
 	"github.com/comms-broker/gm-runner/internal/budget"
 	"github.com/comms-broker/gm-runner/internal/buildinfo"
@@ -130,6 +131,7 @@ type runner struct {
 	serveErr  chan error
 
 	stopServers func()
+	stopTracing func()
 	stopBacklog func()
 	flushEvents func(ctx context.Context)
 }
@@ -355,6 +357,24 @@ func (r *runner) startListeners(c *cleanup) error {
 		b = r.budget
 	}
 	version := r.versionInfo()
+	tr, err := newTracing(context.Background(), cfg.OTLPEndpoint(), r.info.Version)
+	if err != nil {
+		return err
+	}
+	if tr != nil {
+		otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) {
+			r.log.Warn("trace export failed", slog.String("event", "trace_export_failed"), slog.String("error", err.Error()))
+		}))
+		stopTracing := once(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
+			defer cancel()
+			if err := tr.shutdown(ctx); err != nil {
+				r.log.Warn("traces not flushed", slog.String("event", "trace_flush"), slog.String("error", err.Error()))
+			}
+		})
+		c.push(stopTracing)
+		r.stopTracing = stopTracing
+	}
 	gs, err := rpc.New(rpc.Options{
 		Engine:         r.ref,
 		Pairing:        r.pairing,
@@ -368,6 +388,7 @@ func (r *runner) startListeners(c *cleanup) error {
 		MediaMaxBytes:  cfg.MediaMaxBytes(),
 		MediaGone:      []error{gm.ErrMediaGone, fake.ErrUnknownMedia},
 		MediaCorrupt:   gm.MediaCorrupt,
+		ServerOptions:  tr.serverOptions(),
 	})
 	if err != nil {
 		return fmt.Errorf("app: gRPC server: %w", err)
@@ -410,6 +431,9 @@ func (r *runner) startListeners(c *cleanup) error {
 		defer cancel()
 		_ = hs.Shutdown(ctx)
 		wg.Wait()
+		if r.stopTracing != nil {
+			r.stopTracing()
+		}
 	})
 	c.push(r.stopServers)
 	return nil
