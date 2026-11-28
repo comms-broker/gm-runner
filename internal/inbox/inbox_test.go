@@ -38,11 +38,40 @@ func (s *fakeSealer) Seal(plain []byte) ([]byte, error) {
 	return append(out, make([]byte, s.overhead)...), nil
 }
 
+type fakeClock struct {
+	mu     sync.Mutex
+	now    time.Time
+	sleeps []time.Duration
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) After(d time.Duration) <-chan time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+	c.sleeps = append(c.sleeps, d)
+	ch := make(chan time.Time, 1)
+	ch <- c.now
+	return ch
+}
+
+func (c *fakeClock) slept() []time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]time.Duration(nil), c.sleeps...)
+}
+
 type fakeAppender struct {
 	mu      sync.Mutex
 	rows    [][]byte
 	calls   int
 	failAt  map[int]error
+	always  error
 	block   bool
 	entered chan struct{}
 }
@@ -52,6 +81,9 @@ func (a *fakeAppender) AppendInbox(ctx context.Context, payload []byte) error {
 	a.calls++
 	call, block, entered := a.calls, a.block, a.entered
 	err := a.failAt[call]
+	if a.always != nil {
+		err = a.always
+	}
 	a.mu.Unlock()
 	if block {
 		if entered != nil {
@@ -142,6 +174,7 @@ func (s *memStore) Swap(_ context.Context, p, c string) (string, bool, error) {
 
 type rig struct {
 	w        *inbox.Writer
+	clock    *fakeClock
 	sealer   *fakeSealer
 	appender *fakeAppender
 	metrics  *fakeMetrics
@@ -155,8 +188,9 @@ func newRig(t testing.TB, timeout time.Duration) *rig {
 		appender: &fakeAppender{failAt: map[int]error{}},
 		metrics:  newMetrics(),
 		store:    &memStore{last: map[string]string{}},
+		clock:    &fakeClock{now: time.Unix(1_700_000_000, 0)},
 	}
-	w, err := inbox.New(inbox.Options{Sealer: r.sealer, Appender: r.appender, Links: links.New(r.store), Metrics: r.metrics, Timeout: timeout})
+	w, err := inbox.New(inbox.Options{Sealer: r.sealer, Appender: r.appender, Links: links.New(r.store), Metrics: r.metrics, Clock: r.clock, Timeout: timeout})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -368,6 +402,7 @@ func TestLinkSwapFailureRefusesAndRepeatsLink(t *testing.T) {
 	assertIDs(t, r.appender,
 		"contact:gm:+15550100001",
 		"link:gm:sms-1>gm:rcs-2", "contact:gm:+15550100001",
+		"link:gm:sms-1>gm:rcs-2",
 		"contact:gm:+15550100001",
 	)
 	if r.store.last["gm:+15550100001"] != "rcs-2" {
@@ -382,8 +417,9 @@ func TestRefusals(t *testing.T) {
 		setup  func(*rig)
 		reason string
 	}{
-		{"backlog full", func(r *rig) { r.appender.failAt[1] = fmt.Errorf("insert: %w", inbox.ErrBacklogFull) }, inbox.ReasonBacklogFull},
-		{"append error", func(r *rig) { r.appender.failAt[1] = errors.New("connection reset") }, inbox.ReasonStoreError},
+		{"backlog full", func(r *rig) { r.appender.always = fmt.Errorf("insert: %w", inbox.ErrBacklogFull) }, inbox.ReasonBacklogFull},
+		{"transient", func(r *rig) { r.appender.always = fmt.Errorf("insert: %w", inbox.ErrTransient) }, inbox.ReasonStoreError},
+		{"append error", func(r *rig) { r.appender.failAt[1] = errors.New("syntax error") }, inbox.ReasonStoreError},
 		{"seal error", func(r *rig) { r.sealer.err = errors.New("no key") }, inbox.ReasonStoreError},
 	}
 	for _, tt := range tests {
@@ -409,7 +445,7 @@ func TestSealFailureWritesNothingOfTheEvent(t *testing.T) {
 
 func TestRedeliveryDoesNotDuplicate(t *testing.T) {
 	r := newRig(t, time.Second)
-	r.appender.failAt[2] = inbox.ErrBacklogFull
+	r.appender.failAt[2] = errors.New("x")
 	ev := message(t, "7", 3)
 	if r.w.Handle(ev) {
 		t.Fatal("accepted despite a failed append")
@@ -426,7 +462,7 @@ func TestRedeliveryDoesNotDuplicate(t *testing.T) {
 		t.Fatal("second redelivery refused")
 	}
 	assertIDs(t, r.appender, "7", "7.2", "7.3", "7", "7.2", "7.3")
-	r.metrics.assert(t, map[string]int{inbox.ReasonBacklogFull: 1}, map[string]int{})
+	r.metrics.assert(t, map[string]int{inbox.ReasonStoreError: 1}, map[string]int{})
 }
 
 func TestRedeliveryAfterRepeatedFailures(t *testing.T) {
@@ -459,13 +495,13 @@ func TestLinkRedeliveredAfterPartialFailure(t *testing.T) {
 	if !r.w.Handle(direct(t, "rcs-2")) {
 		t.Fatal("redelivery refused")
 	}
-	assertIDs(t, r.appender, "contact:gm:+15550100001", "link:gm:sms-1>gm:rcs-2", "contact:gm:+15550100001")
+	assertIDs(t, r.appender, "contact:gm:+15550100001", "link:gm:sms-1>gm:rcs-2", "link:gm:sms-1>gm:rcs-2", "contact:gm:+15550100001")
 }
 
 func TestLinkNotLostWhenItsAppendFails(t *testing.T) {
 	r := newRig(t, time.Second)
 	r.w.Handle(direct(t, "sms-1"))
-	r.appender.failAt[2] = inbox.ErrBacklogFull
+	r.appender.failAt[2] = errors.New("x")
 	if r.w.Handle(direct(t, "rcs-2")) {
 		t.Fatal("accepted")
 	}
@@ -483,7 +519,7 @@ func TestOversizedPayloadDropped(t *testing.T) {
 		t.Fatal("refused")
 	}
 	assertIDs(t, r.appender, "1.2")
-	r.metrics.assert(t, map[string]int{}, map[string]int{inbox.ReasonInvalid: 1})
+	r.metrics.assert(t, map[string]int{}, map[string]int{inbox.ReasonTooLarge: 1})
 }
 
 func TestOversizedSealedPayloadDropped(t *testing.T) {
@@ -493,7 +529,7 @@ func TestOversizedSealedPayloadDropped(t *testing.T) {
 		t.Fatal("refused")
 	}
 	assertIDs(t, r.appender)
-	r.metrics.assert(t, map[string]int{}, map[string]int{inbox.ReasonInvalid: 1})
+	r.metrics.assert(t, map[string]int{}, map[string]int{inbox.ReasonTooLarge: 1})
 }
 
 func TestAppendBoundedByTimeout(t *testing.T) {
@@ -587,4 +623,99 @@ func TestConcurrentHandleKeepsEventsContiguous(t *testing.T) {
 		}
 		last[g] = base
 	}
+}
+
+func TestRefusedRowDoesNotSuppressLaterLink(t *testing.T) {
+	r := newRig(t, time.Second)
+	if !r.w.Handle(direct(t, "sms-1")) {
+		t.Fatal("refused")
+	}
+	r.appender.failAt[3] = errors.New("x")
+	if r.w.Handle(direct(t, "rcs-2")) {
+		t.Fatal("accepted despite a failed append")
+	}
+	for _, conv := range []string{"sms-1", "rcs-2"} {
+		if !r.w.Handle(direct(t, conv)) {
+			t.Fatalf("%s refused", conv)
+		}
+	}
+	assertIDs(t, r.appender,
+		"contact:gm:+15550100001",
+		"link:gm:sms-1>gm:rcs-2",
+		"contact:gm:+15550100001",
+		"link:gm:sms-1>gm:rcs-2", "contact:gm:+15550100001",
+	)
+	if r.store.last["gm:+15550100001"] != "rcs-2" {
+		t.Fatalf("store holds %q", r.store.last["gm:+15550100001"])
+	}
+}
+
+func TestMemoryIsScopedToTheEvent(t *testing.T) {
+	r := newRig(t, time.Second)
+	r.appender.failAt[2] = errors.New("x")
+	if r.w.Handle(message(t, "7", 3)) {
+		t.Fatal("accepted despite a failed append")
+	}
+	if !r.w.Handle(message(t, "7", 1)) {
+		t.Fatal("refused")
+	}
+	assertIDs(t, r.appender, "7", "7")
+}
+
+func TestTransientAppendIsRetried(t *testing.T) {
+	r := newRig(t, time.Second)
+	r.appender.failAt[1] = fmt.Errorf("insert: %w", inbox.ErrTransient)
+	r.appender.failAt[2] = fmt.Errorf("insert: %w", inbox.ErrBacklogFull)
+	if !r.w.Handle(message(t, "1", 0)) {
+		t.Fatal("refused")
+	}
+	assertIDs(t, r.appender, "1")
+	if got := fmt.Sprint(r.clock.slept()); got != "[250ms 500ms]" {
+		t.Fatalf("slept %s", got)
+	}
+	r.metrics.assert(t, map[string]int{}, map[string]int{})
+}
+
+func TestRetryGivesUpAfterThirtySeconds(t *testing.T) {
+	r := newRig(t, time.Minute)
+	r.appender.always = inbox.ErrBacklogFull
+	if r.w.Handle(message(t, "1", 0)) {
+		t.Fatal("accepted")
+	}
+	want := "[250ms 500ms 1s 2s 4s 5s 5s 5s 5s]"
+	if got := fmt.Sprint(r.clock.slept()); got != want {
+		t.Fatalf("slept %s, want %s", got, want)
+	}
+	if r.appender.calls != 10 {
+		t.Fatalf("%d attempts", r.appender.calls)
+	}
+	r.metrics.assert(t, map[string]int{inbox.ReasonBacklogFull: 1}, map[string]int{})
+}
+
+func TestPermanentAppendErrorIsNotRetried(t *testing.T) {
+	r := newRig(t, time.Second)
+	r.appender.always = errors.New("permission denied")
+	if r.w.Handle(message(t, "1", 0)) {
+		t.Fatal("accepted")
+	}
+	if r.appender.calls != 1 || len(r.clock.slept()) != 0 {
+		t.Fatalf("%d attempts, slept %v", r.appender.calls, r.clock.slept())
+	}
+}
+
+type stuckClock struct{ fakeClock }
+
+func (c *stuckClock) After(time.Duration) <-chan time.Time { return nil }
+
+func TestRetryBoundByTimeout(t *testing.T) {
+	a := &fakeAppender{failAt: map[int]error{}, always: inbox.ErrTransient}
+	m := newMetrics()
+	w, err := inbox.New(inbox.Options{Sealer: &fakeSealer{}, Appender: a, Links: links.New(&memStore{}), Metrics: m, Clock: &stuckClock{}, Timeout: 50 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.Handle(message(t, "1", 0)) {
+		t.Fatal("accepted")
+	}
+	m.assert(t, map[string]int{inbox.ReasonStoreError: 1}, map[string]int{})
 }

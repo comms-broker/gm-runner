@@ -2,7 +2,6 @@
 package inbox
 
 import (
-	"container/list"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -18,13 +17,19 @@ const (
 	MaxPayload = 1 << 20
 	MaxPartial = 256
 
+	MinBackoff = 250 * time.Millisecond
+	MaxBackoff = 5 * time.Second
+	RetryFor   = 30 * time.Second
+
 	ReasonBacklogFull = "backlog_full"
 	ReasonStoreError  = "store_error"
 	ReasonInvalid     = "invalid"
+	ReasonTooLarge    = "too_large"
 )
 
 var (
 	ErrBacklogFull = errors.New("inbox: backlog full")
+	ErrTransient   = errors.New("inbox: transient append failure")
 	errOptions     = errors.New("inbox: sealer, appender, links and a positive timeout are required")
 )
 
@@ -46,6 +51,7 @@ type Options struct {
 	Appender Appender
 	Links    *links.Detector
 	Metrics  Metrics
+	Clock    engine.Clock
 	Timeout  time.Duration
 }
 
@@ -54,17 +60,17 @@ type Writer struct {
 	appender Appender
 	links    *links.Detector
 	metrics  Metrics
+	clock    engine.Clock
 	timeout  time.Duration
 	turn     chan struct{}
-	partial  map[digest]*list.Element
-	order    *list.List
+	partial  *lru[digest, int]
 }
 
 type digest [sha256.Size]byte
 
-type payload struct {
-	sum    digest
-	sealed []byte
+type row struct {
+	sealed   []byte
+	identity bool
 }
 
 func New(o Options) (*Writer, error) {
@@ -74,15 +80,18 @@ func New(o Options) (*Writer, error) {
 	if o.Metrics == nil {
 		o.Metrics = nopMetrics{}
 	}
+	if o.Clock == nil {
+		o.Clock = engine.SystemClock()
+	}
 	return &Writer{
 		sealer:   o.Sealer,
 		appender: o.Appender,
 		links:    o.Links,
 		metrics:  o.Metrics,
+		clock:    o.Clock,
 		timeout:  o.Timeout,
 		turn:     make(chan struct{}, 1),
-		partial:  make(map[digest]*list.Element),
-		order:    list.New(),
+		partial:  newLRU[digest, int](MaxPartial),
 	}, nil
 }
 
@@ -118,68 +127,93 @@ func (w *Writer) write(ctx context.Context, ev engine.Event) bool {
 			envs = append([]*runnerv1.InboxEnvelope{{V: envelope.Version, Event: &runnerv1.InboxEnvelope_Identity{Identity: change.Identity}}}, envs...)
 		}
 	}
-	sums := make([]digest, 0, len(envs))
-	pending := make([]payload, 0, len(envs))
+	rows, sum, ok := w.seal(envs)
+	if !ok {
+		return false
+	}
+	written, _ := w.partial.get(sum)
+	for i, r := range rows {
+		if i < written && !r.identity {
+			continue
+		}
+		if err := w.append(ctx, r.sealed); err != nil {
+			if n := max(written, i); n > 0 {
+				w.partial.put(sum, n)
+			}
+			w.refuse(err)
+			return false
+		}
+	}
+	w.partial.put(sum, len(rows))
+	if err := w.links.Commit(ctx, change); err != nil {
+		w.metrics.Refused(ReasonStoreError)
+		return false
+	}
+	w.partial.remove(sum)
+	return true
+}
+
+func (w *Writer) seal(envs []*runnerv1.InboxEnvelope) ([]row, digest, bool) {
+	rows := make([]row, 0, len(envs))
+	h := sha256.New()
 	for _, env := range envs {
 		plain, err := envelope.Marshal(env)
-		if err != nil || len(plain) > MaxPayload {
+		if err != nil {
 			w.metrics.Dropped(ReasonInvalid)
 			continue
 		}
-		sum := sha256.Sum256(plain)
-		sums = append(sums, sum)
-		if _, written := w.partial[sum]; written {
+		if len(plain) > MaxPayload {
+			w.metrics.Dropped(ReasonTooLarge)
 			continue
 		}
 		sealed, err := w.sealer.Seal(plain)
 		if err != nil {
 			w.metrics.Refused(ReasonStoreError)
-			return false
+			return nil, digest{}, false
 		}
 		if len(sealed) > MaxPayload {
-			w.metrics.Dropped(ReasonInvalid)
+			w.metrics.Dropped(ReasonTooLarge)
 			continue
 		}
-		pending = append(pending, payload{sum: sum, sealed: sealed})
+		part := sha256.Sum256(plain)
+		h.Write(part[:])
+		rows = append(rows, row{sealed: sealed, identity: env.GetIdentity() != nil})
 	}
-	for _, p := range pending {
-		if err := w.appender.AppendInbox(ctx, p.sealed); err != nil {
-			if errors.Is(err, ErrBacklogFull) {
-				w.metrics.Refused(ReasonBacklogFull)
-			} else {
-				w.metrics.Refused(ReasonStoreError)
-			}
-			return false
-		}
-		w.remember(p.sum)
-	}
-	if err := w.links.Commit(ctx, change); err != nil {
-		w.metrics.Refused(ReasonStoreError)
-		return false
-	}
-	for _, sum := range sums {
-		w.forget(sum)
-	}
-	return true
+	var sum digest
+	h.Sum(sum[:0])
+	return rows, sum, true
 }
 
-func (w *Writer) remember(sum digest) {
-	if _, ok := w.partial[sum]; ok {
+func (w *Writer) append(ctx context.Context, sealed []byte) error {
+	start := w.clock.Now()
+	backoff := MinBackoff
+	for {
+		err := w.appender.AppendInbox(ctx, sealed)
+		if err == nil || !retryable(err) || ctx.Err() != nil {
+			return err
+		}
+		if w.clock.Now().Sub(start)+backoff > RetryFor {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-w.clock.After(backoff):
+		}
+		backoff = min(2*backoff, MaxBackoff)
+	}
+}
+
+func retryable(err error) bool {
+	return errors.Is(err, ErrTransient) || errors.Is(err, ErrBacklogFull)
+}
+
+func (w *Writer) refuse(err error) {
+	if errors.Is(err, ErrBacklogFull) {
+		w.metrics.Refused(ReasonBacklogFull)
 		return
 	}
-	for w.order.Len() >= MaxPartial {
-		oldest := w.order.Front()
-		delete(w.partial, oldest.Value.(digest))
-		w.order.Remove(oldest)
-	}
-	w.partial[sum] = w.order.PushBack(sum)
-}
-
-func (w *Writer) forget(sum digest) {
-	if el, ok := w.partial[sum]; ok {
-		w.order.Remove(el)
-		delete(w.partial, sum)
-	}
+	w.metrics.Refused(ReasonStoreError)
 }
 
 type nopMetrics struct{}
