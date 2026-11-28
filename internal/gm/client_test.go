@@ -573,3 +573,19 @@ func TestDeletionsDuringADatabaseSyncAreIgnored(t *testing.T) {
 		t.Fatal("a wipe kept the database sync flag")
 	}
 }
+
+func TestConversationOnAnAbandonedConnectionIsFetchedAgain(t *testing.T) {
+	c, _ := storedClient(t, newFakeGoogle())
+	old, oldGate := testConnection(t, c)
+	calls := 0
+	c.OnEvent(func(engine.Event) bool { calls++; return true })
+	testConnection(t, c)
+	c.dispatch(old, directRCS())
+	c.dispatch(old, &gmproto.Conversation{})
+	if calls != 0 || !oldGate.isTainted() {
+		t.Fatalf("a conversation on an abandoned connection was handed on (%d events) or acknowledged", calls)
+	}
+	if _, ok := c.stale.get("11"); !ok || c.stale.len() != 1 {
+		t.Fatalf("stale conversations = %v, want the abandoned one", c.stale.keys())
+	}
+}

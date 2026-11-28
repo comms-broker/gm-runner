@@ -43,7 +43,8 @@ libgm:
   `IsOld` conversation event without calling the handler (and acks it), and it drops `IsOld`
   user alerts too. A refused `Conversation` (an inbox failure, or any conversation while the
   owner check is pending, which covers every conversation event of the first connection
-  after a QR pairing) is therefore lost from the event stream. The adapter compensates: it
+  after a QR pairing, or one that a long poll parses after the engine abandoned its
+  connection) is therefore lost from the event stream. The adapter compensates: it
   remembers the ids of refused conversations (at most 256, oldest dropped first) and, after
   the next connection opens, fetches each with `GetConversation` and delivers the result
   like a live event; an id is forgotten once a delivery is taken or the phone does not know

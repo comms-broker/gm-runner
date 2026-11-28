@@ -287,6 +287,9 @@ func (c *Client) onLibgm(cn *connection, evt any) {
 func (c *Client) dispatch(cn *connection, evt any) {
 	if !c.current(cn) {
 		cn.gate.taint()
+		if conv, ok := evt.(*gmproto.Conversation); ok && conv.GetConversationID() != "" {
+			c.stale.put(conv.GetConversationID(), struct{}{})
+		}
 		return
 	}
 	switch e := evt.(type) {
