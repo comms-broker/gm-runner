@@ -87,12 +87,6 @@ func (d *Detector) Commit(l *Link) {
 	}
 }
 
-func (d *Detector) Pending() int {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return len(d.pending)
-}
-
 func (d *Detector) remember(l *Link) {
 	d.forget(l.participant)
 	for d.order.Len() >= MaxPending {

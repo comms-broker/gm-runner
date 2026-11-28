@@ -1,0 +1,555 @@
+package inbox_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/comms-broker/gm-runner/internal/engine"
+	runnerv1 "github.com/comms-broker/gm-runner/internal/gen/commsbroker/runner/v1"
+	"github.com/comms-broker/gm-runner/internal/inbox"
+	"github.com/comms-broker/gm-runner/internal/links"
+)
+
+var sealPrefix = []byte("sealed:")
+
+type fakeSealer struct {
+	mu       sync.Mutex
+	err      error
+	overhead int
+	calls    int
+}
+
+func (s *fakeSealer) Seal(plain []byte) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls++
+	if s.err != nil {
+		return nil, s.err
+	}
+	out := append(bytes.Clone(sealPrefix), plain...)
+	return append(out, make([]byte, s.overhead)...), nil
+}
+
+type fakeAppender struct {
+	mu      sync.Mutex
+	rows    [][]byte
+	calls   int
+	failAt  map[int]error
+	block   bool
+	entered chan struct{}
+}
+
+func (a *fakeAppender) AppendInbox(ctx context.Context, payload []byte) error {
+	a.mu.Lock()
+	a.calls++
+	call, block, entered := a.calls, a.block, a.entered
+	err := a.failAt[call]
+	a.mu.Unlock()
+	if block {
+		if entered != nil {
+			entered <- struct{}{}
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	if err != nil {
+		return err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.rows = append(a.rows, bytes.Clone(payload))
+	return nil
+}
+
+func (a *fakeAppender) envelopes(t testing.TB) []*runnerv1.InboxEnvelope {
+	t.Helper()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]*runnerv1.InboxEnvelope, 0, len(a.rows))
+	for _, row := range a.rows {
+		plain, ok := bytes.CutPrefix(row, sealPrefix)
+		if !ok {
+			t.Fatal("row was not sealed")
+		}
+		env := &runnerv1.InboxEnvelope{}
+		if err := proto.Unmarshal(plain, env); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, env)
+	}
+	return out
+}
+
+type fakeMetrics struct {
+	mu      sync.Mutex
+	refused map[string]int
+	dropped map[string]int
+}
+
+func newMetrics() *fakeMetrics {
+	return &fakeMetrics{refused: map[string]int{}, dropped: map[string]int{}}
+}
+
+func (m *fakeMetrics) Refused(r string) { m.mu.Lock(); m.refused[r]++; m.mu.Unlock() }
+func (m *fakeMetrics) Dropped(r string) { m.mu.Lock(); m.dropped[r]++; m.mu.Unlock() }
+
+func (m *fakeMetrics) assert(t testing.TB, refused, dropped map[string]int) {
+	t.Helper()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if fmt.Sprint(m.refused) != fmt.Sprint(refused) || fmt.Sprint(m.dropped) != fmt.Sprint(dropped) {
+		t.Fatalf("refused %v dropped %v, want %v and %v", m.refused, m.dropped, refused, dropped)
+	}
+}
+
+type memStore struct {
+	mu   sync.Mutex
+	last map[string]string
+	err  error
+}
+
+func (s *memStore) Swap(_ context.Context, p, c string) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return "", false, s.err
+	}
+	prev := s.last[p]
+	if prev == c {
+		return prev, false, nil
+	}
+	s.last[p] = c
+	return prev, true, nil
+}
+
+type rig struct {
+	w        *inbox.Writer
+	sealer   *fakeSealer
+	appender *fakeAppender
+	metrics  *fakeMetrics
+	store    *memStore
+}
+
+func newRig(t testing.TB, timeout time.Duration) *rig {
+	t.Helper()
+	r := &rig{
+		sealer:   &fakeSealer{},
+		appender: &fakeAppender{failAt: map[int]error{}},
+		metrics:  newMetrics(),
+		store:    &memStore{last: map[string]string{}},
+	}
+	w, err := inbox.New(inbox.Options{Sealer: r.sealer, Appender: r.appender, Links: links.New(r.store), Metrics: r.metrics, Timeout: timeout})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.w = w
+	return r
+}
+
+func chat(t testing.TB, conv string) engine.ChatID {
+	t.Helper()
+	c, err := engine.NewChatID(conv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func party(t testing.TB, raw string) engine.ParticipantID {
+	t.Helper()
+	p, err := engine.ParticipantFromAddress(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func message(t testing.TB, id string, attachments int) engine.Message {
+	m := engine.Message{Chat: chat(t, "42"), ID: id, Sender: party(t, "+15550100001"), Text: "hi " + id}
+	for range attachments {
+		m.Attachments = append(m.Attachments, engine.Attachment{Kind: engine.MediaImage, MimeType: "image/png", Size: 1})
+	}
+	return m
+}
+
+func direct(t testing.TB, conv string) engine.Conversation {
+	return engine.Conversation{Chat: chat(t, conv), Participants: []engine.Participant{
+		{ID: party(t, "+15550100009"), Self: true},
+		{ID: party(t, "+15550100001"), Name: "Alice"},
+	}}
+}
+
+func ids(envs []*runnerv1.InboxEnvelope) []string {
+	out := make([]string, 0, len(envs))
+	for _, env := range envs {
+		switch e := env.GetEvent().(type) {
+		case *runnerv1.InboxEnvelope_Message:
+			out = append(out, e.Message.GetId())
+		case *runnerv1.InboxEnvelope_Identity:
+			out = append(out, "link:"+e.Identity.GetFromId()+">"+e.Identity.GetToId())
+		case *runnerv1.InboxEnvelope_Contact:
+			out = append(out, "contact:"+e.Contact.GetUser())
+		case *runnerv1.InboxEnvelope_Group:
+			out = append(out, "group:"+e.Group.GetChat())
+		}
+	}
+	return out
+}
+
+func assertIDs(t testing.TB, a *fakeAppender, want ...string) {
+	t.Helper()
+	if got := strings.Join(ids(a.envelopes(t)), " "); got != strings.Join(want, " ") {
+		t.Fatalf("rows %q, want %q", got, strings.Join(want, " "))
+	}
+}
+
+func TestNewRequiresDependencies(t *testing.T) {
+	ok := inbox.Options{Sealer: &fakeSealer{}, Appender: &fakeAppender{}, Links: links.New(&memStore{}), Timeout: time.Second}
+	if w, err := inbox.New(ok); err != nil || w == nil {
+		t.Fatalf("valid options refused: %v", err)
+	}
+	for name, mutate := range map[string]func(*inbox.Options){
+		"sealer":   func(o *inbox.Options) { o.Sealer = nil },
+		"appender": func(o *inbox.Options) { o.Appender = nil },
+		"links":    func(o *inbox.Options) { o.Links = nil },
+		"timeout":  func(o *inbox.Options) { o.Timeout = 0 },
+	} {
+		o := ok
+		mutate(&o)
+		if w, err := inbox.New(o); err == nil || w != nil {
+			t.Fatalf("missing %s accepted", name)
+		}
+	}
+}
+
+func TestWritesMessage(t *testing.T) {
+	r := newRig(t, time.Second)
+	if !r.w.Handle(message(t, "1", 0)) {
+		t.Fatal("refused")
+	}
+	envs := r.appender.envelopes(t)
+	if len(envs) != 1 || envs[0].GetV() != 1 || envs[0].GetMessage().GetText() != "hi 1" || envs[0].GetMessage().GetChat() != "gm:42" {
+		t.Fatalf("rows %v", envs)
+	}
+	r.metrics.assert(t, map[string]int{}, map[string]int{})
+}
+
+func TestWritesEveryDataKind(t *testing.T) {
+	r := newRig(t, time.Second)
+	alice := party(t, "+15550100001")
+	group := engine.Conversation{Chat: chat(t, "77"), Group: true, Name: "G", Participants: []engine.Participant{{ID: alice}}}
+	for _, ev := range []engine.Event{
+		engine.Edit{Chat: chat(t, "42"), ID: "1", Sender: alice, Text: "e", Fingerprint: "ff"},
+		engine.Revoke{Chat: chat(t, "42"), ID: "1", Sender: alice},
+		group,
+	} {
+		if !r.w.Handle(ev) {
+			t.Fatalf("%T refused", ev)
+		}
+	}
+	assertIDs(t, r.appender, "1~ff", "1~revoke", "group:gm:77")
+}
+
+func TestAttachmentsInOrder(t *testing.T) {
+	r := newRig(t, time.Second)
+	if !r.w.Handle(message(t, "9", 3)) {
+		t.Fatal("refused")
+	}
+	assertIDs(t, r.appender, "9", "9.2", "9.3")
+	if r.w.Partial() != 0 {
+		t.Fatal("completed event left partial state")
+	}
+}
+
+func TestNonDataEventsPass(t *testing.T) {
+	r := newRig(t, time.Second)
+	for _, ev := range []engine.Event{engine.Connected{Epoch: 1}, engine.PairingQR{Payload: "x"}, nil} {
+		if !r.w.Handle(ev) {
+			t.Fatalf("%T refused", ev)
+		}
+	}
+	if r.appender.calls != 0 || r.sealer.calls != 0 {
+		t.Fatal("non-data event written")
+	}
+}
+
+func TestInvalidIsDropped(t *testing.T) {
+	r := newRig(t, time.Second)
+	if !r.w.Handle(engine.Message{Chat: chat(t, "42"), ID: "1"}) {
+		t.Fatal("invalid event refused instead of dropped")
+	}
+	if r.appender.calls != 0 {
+		t.Fatal("invalid event written")
+	}
+	r.metrics.assert(t, map[string]int{}, map[string]int{inbox.ReasonInvalid: 1})
+}
+
+func TestConversationYieldingNothing(t *testing.T) {
+	r := newRig(t, time.Second)
+	c := engine.Conversation{Chat: chat(t, "5"), Participants: []engine.Participant{{ID: party(t, "bob@example.org")}}}
+	if !r.w.Handle(c) || r.appender.calls != 0 {
+		t.Fatal("nameless direct conversation wrote a row or was refused")
+	}
+	r.metrics.assert(t, map[string]int{}, map[string]int{})
+}
+
+func TestLinkWrittenBeforeConversation(t *testing.T) {
+	r := newRig(t, time.Second)
+	if !r.w.Handle(direct(t, "sms-1")) || !r.w.Handle(direct(t, "rcs-2")) || !r.w.Handle(direct(t, "rcs-2")) {
+		t.Fatal("refused")
+	}
+	assertIDs(t, r.appender,
+		"contact:gm:+15550100001",
+		"link:gm:sms-1>gm:rcs-2", "contact:gm:+15550100001",
+		"contact:gm:+15550100001",
+	)
+	link := r.appender.envelopes(t)[1].GetIdentity()
+	if link.GetSource() != "rcs_fallback" {
+		t.Fatalf("source %q", link.GetSource())
+	}
+}
+
+func TestLinkWithoutContactName(t *testing.T) {
+	r := newRig(t, time.Second)
+	c := direct(t, "sms-1")
+	c.Participants[1].Name = ""
+	r.w.Handle(c)
+	c.Chat = chat(t, "rcs-2")
+	if !r.w.Handle(c) {
+		t.Fatal("refused")
+	}
+	assertIDs(t, r.appender, "link:gm:sms-1>gm:rcs-2")
+}
+
+func TestLinkStoreFailureRefuses(t *testing.T) {
+	r := newRig(t, time.Second)
+	r.store.err = errors.New("db down")
+	if r.w.Handle(direct(t, "sms-1")) {
+		t.Fatal("accepted despite a store failure")
+	}
+	if r.appender.calls != 0 {
+		t.Fatal("row written despite a store failure")
+	}
+	r.metrics.assert(t, map[string]int{inbox.ReasonStoreError: 1}, map[string]int{})
+}
+
+func TestRefusals(t *testing.T) {
+	tests := []struct {
+		name   string
+		setup  func(*rig)
+		reason string
+	}{
+		{"backlog full", func(r *rig) { r.appender.failAt[1] = fmt.Errorf("insert: %w", inbox.ErrBacklogFull) }, inbox.ReasonBacklogFull},
+		{"append error", func(r *rig) { r.appender.failAt[1] = errors.New("connection reset") }, inbox.ReasonStoreError},
+		{"seal error", func(r *rig) { r.sealer.err = errors.New("no key") }, inbox.ReasonStoreError},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newRig(t, time.Second)
+			tt.setup(r)
+			if r.w.Handle(message(t, "1", 0)) {
+				t.Fatal("accepted")
+			}
+			r.metrics.assert(t, map[string]int{tt.reason: 1}, map[string]int{})
+			assertIDs(t, r.appender)
+		})
+	}
+}
+
+func TestSealFailureWritesNothingOfTheEvent(t *testing.T) {
+	r := newRig(t, time.Second)
+	r.sealer.err = errors.New("no key")
+	if r.w.Handle(message(t, "1", 3)) || r.appender.calls != 0 {
+		t.Fatal("partial write before sealing finished")
+	}
+}
+
+func TestRedeliveryDoesNotDuplicate(t *testing.T) {
+	r := newRig(t, time.Second)
+	r.appender.failAt[2] = inbox.ErrBacklogFull
+	ev := message(t, "7", 3)
+	if r.w.Handle(ev) {
+		t.Fatal("accepted despite a failed append")
+	}
+	assertIDs(t, r.appender, "7")
+	if !r.w.Handle(ev) {
+		t.Fatal("redelivery refused")
+	}
+	assertIDs(t, r.appender, "7", "7.2", "7.3")
+	if r.w.Partial() != 0 {
+		t.Fatal("partial state kept after the event completed")
+	}
+	if !r.w.Handle(ev) {
+		t.Fatal("second redelivery refused")
+	}
+	assertIDs(t, r.appender, "7", "7.2", "7.3", "7", "7.2", "7.3")
+	r.metrics.assert(t, map[string]int{inbox.ReasonBacklogFull: 1}, map[string]int{})
+}
+
+func TestRedeliveryAfterRepeatedFailures(t *testing.T) {
+	r := newRig(t, time.Second)
+	r.appender.failAt[2] = errors.New("x")
+	r.appender.failAt[4] = errors.New("x")
+	ev := message(t, "7", 4)
+	for range 2 {
+		if r.w.Handle(ev) {
+			t.Fatal("accepted despite failures")
+		}
+	}
+	assertIDs(t, r.appender, "7", "7.2")
+	if !r.w.Handle(ev) {
+		t.Fatal("refused")
+	}
+	assertIDs(t, r.appender, "7", "7.2", "7.3", "7.4")
+}
+
+func TestLinkRedeliveredAfterPartialFailure(t *testing.T) {
+	r := newRig(t, time.Second)
+	if !r.w.Handle(direct(t, "sms-1")) {
+		t.Fatal("refused")
+	}
+	r.appender.failAt[3] = errors.New("x")
+	if r.w.Handle(direct(t, "rcs-2")) {
+		t.Fatal("accepted despite a failed append")
+	}
+	assertIDs(t, r.appender, "contact:gm:+15550100001", "link:gm:sms-1>gm:rcs-2")
+	if !r.w.Handle(direct(t, "rcs-2")) {
+		t.Fatal("redelivery refused")
+	}
+	assertIDs(t, r.appender, "contact:gm:+15550100001", "link:gm:sms-1>gm:rcs-2", "contact:gm:+15550100001")
+}
+
+func TestLinkNotLostWhenItsAppendFails(t *testing.T) {
+	r := newRig(t, time.Second)
+	r.w.Handle(direct(t, "sms-1"))
+	r.appender.failAt[2] = inbox.ErrBacklogFull
+	if r.w.Handle(direct(t, "rcs-2")) {
+		t.Fatal("accepted")
+	}
+	if !r.w.Handle(direct(t, "rcs-2")) {
+		t.Fatal("refused")
+	}
+	assertIDs(t, r.appender, "contact:gm:+15550100001", "link:gm:sms-1>gm:rcs-2", "contact:gm:+15550100001")
+}
+
+func TestOversizedPayloadDropped(t *testing.T) {
+	r := newRig(t, time.Second)
+	big := message(t, "1", 2)
+	big.Text = strings.Repeat("x", inbox.MaxPayload)
+	if !r.w.Handle(big) {
+		t.Fatal("refused")
+	}
+	assertIDs(t, r.appender, "1.2")
+	r.metrics.assert(t, map[string]int{}, map[string]int{inbox.ReasonInvalid: 1})
+}
+
+func TestOversizedSealedPayloadDropped(t *testing.T) {
+	r := newRig(t, time.Second)
+	r.sealer.overhead = inbox.MaxPayload
+	if !r.w.Handle(message(t, "1", 0)) {
+		t.Fatal("refused")
+	}
+	assertIDs(t, r.appender)
+	r.metrics.assert(t, map[string]int{}, map[string]int{inbox.ReasonInvalid: 1})
+}
+
+func TestAppendBoundedByTimeout(t *testing.T) {
+	r := newRig(t, 50*time.Millisecond)
+	r.appender.block = true
+	start := time.Now()
+	if r.w.Handle(message(t, "1", 0)) {
+		t.Fatal("accepted")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("took %v", elapsed)
+	}
+	r.metrics.assert(t, map[string]int{inbox.ReasonStoreError: 1}, map[string]int{})
+}
+
+func TestWaitingForTurnBoundedByTimeout(t *testing.T) {
+	r := newRig(t, 300*time.Millisecond)
+	r.appender.block = true
+	r.appender.entered = make(chan struct{}, 1)
+	done := make(chan bool)
+	go func() { done <- r.w.Handle(message(t, "1", 0)) }()
+	<-r.appender.entered
+	start := time.Now()
+	if r.w.Handle(message(t, "2", 0)) {
+		t.Fatal("accepted while the writer was busy")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("took %v", elapsed)
+	}
+	if <-done {
+		t.Fatal("blocked append accepted")
+	}
+	r.metrics.assert(t, map[string]int{inbox.ReasonStoreError: 2}, map[string]int{})
+}
+
+func TestNilMetrics(t *testing.T) {
+	w, err := inbox.New(inbox.Options{Sealer: &fakeSealer{}, Appender: &fakeAppender{}, Links: links.New(&memStore{}), Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !w.Handle(engine.Message{}) {
+		t.Fatal("invalid event refused")
+	}
+}
+
+func TestPartialStateBounded(t *testing.T) {
+	r := newRig(t, time.Second)
+	for i := range inbox.MaxPartial + 40 {
+		r.appender.mu.Lock()
+		r.appender.failAt[r.appender.calls+2] = errors.New("x")
+		r.appender.mu.Unlock()
+		if r.w.Handle(message(t, fmt.Sprint(i), 2)) {
+			t.Fatal("accepted")
+		}
+	}
+	if got := r.w.Partial(); got != inbox.MaxPartial {
+		t.Fatalf("partial %d", got)
+	}
+}
+
+func TestConcurrentHandleKeepsEventsContiguous(t *testing.T) {
+	r := newRig(t, 5*time.Second)
+	const goroutines, events, attachments = 8, 25, 3
+	var wg sync.WaitGroup
+	for g := range goroutines {
+		wg.Go(func() {
+			for i := range events {
+				if !r.w.Handle(message(t, fmt.Sprintf("g%d-%03d", g, i), attachments)) {
+					t.Error("refused")
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	got := ids(r.appender.envelopes(t))
+	if len(got) != goroutines*events*attachments {
+		t.Fatalf("%d rows", len(got))
+	}
+	last := map[string]string{}
+	for i := 0; i < len(got); i += attachments {
+		base := got[i]
+		for n := 2; n <= attachments; n++ {
+			if got[i+n-1] != fmt.Sprintf("%s.%d", base, n) {
+				t.Fatalf("event %s interleaved at row %d: %v", base, i+n-1, got[i:i+attachments])
+			}
+		}
+		g := base[:strings.IndexByte(base, '-')]
+		if prev, ok := last[g]; ok && prev >= base {
+			t.Fatalf("goroutine %s out of order: %s after %s", g, base, prev)
+		}
+		last[g] = base
+	}
+}
