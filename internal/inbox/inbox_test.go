@@ -710,11 +710,11 @@ func TestRetryGivesUpAfterThirtySeconds(t *testing.T) {
 	if r.w.Handle(message(t, "1", 0)) {
 		t.Fatal("accepted")
 	}
-	want := "[250ms 500ms 1s 2s 4s 5s 5s 5s 5s]"
+	want := "[250ms 500ms 1s 2s 4s 5s 5s 5s 5s 2.25s]"
 	if got := fmt.Sprint(r.clock.slept()); got != want {
 		t.Fatalf("slept %s, want %s", got, want)
 	}
-	if r.appender.calls != 10 {
+	if r.appender.calls != 11 {
 		t.Fatalf("%d attempts", r.appender.calls)
 	}
 	r.metrics.assert(t, map[string]int{inbox.ReasonBacklogFull: 1}, map[string]int{})

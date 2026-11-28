@@ -263,13 +263,14 @@ func (w *Writer) append(ctx context.Context, sealed []byte) error {
 		if err == nil || !retryable(err) || ctx.Err() != nil {
 			return err
 		}
-		if w.clock.Now().Sub(start)+backoff > RetryFor {
+		left := RetryFor - w.clock.Now().Sub(start)
+		if left <= 0 {
 			return err
 		}
 		select {
 		case <-ctx.Done():
 			return err
-		case <-w.clock.After(backoff):
+		case <-w.clock.After(min(backoff, left)):
 		}
 		backoff = min(2*backoff, MaxBackoff)
 	}
