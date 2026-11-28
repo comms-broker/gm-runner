@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -332,6 +333,7 @@ func TestLoserOfAStolenLeaseExitsWithoutWriting(t *testing.T) {
 	if !errors.Is(err, ErrLeaseLost) {
 		t.Fatalf("Run = %v, want ErrLeaseLost\n%s", err, in.logs())
 	}
+	e.assertNothingWrittenAfter(in.fencedAt())
 	rows := len(e.inbox())
 	devices := e.count("SELECT count(*) FROM device_store WHERE account_id = $1", e.acct.AccountID)
 	time.Sleep(500 * time.Millisecond)
@@ -369,6 +371,34 @@ func TestLogRedactKeyTagsIDs(t *testing.T) {
 	logx.SetRedactKey(sub)
 	if want := logx.ID("m-1"); got != want || !strings.HasPrefix(got, "#") {
 		t.Fatalf("tag after a start %q, want %q under the log-redact subkey", got, want)
+	}
+}
+
+func (in *instance) fencedAt() time.Time {
+	in.t.Helper()
+	for line := range strings.SplitSeq(in.logs(), "\n") {
+		if !strings.Contains(line, `"event":"lease_lost"`) {
+			continue
+		}
+		var v struct {
+			FencedAt time.Time `json:"fenced_at"`
+		}
+		if err := json.Unmarshal([]byte(line), &v); err != nil || v.FencedAt.IsZero() {
+			in.t.Fatalf("lease loss without the fence instant: %v\n%s", err, line)
+		}
+		return v.FencedAt
+	}
+	in.t.Fatalf("no lease loss logged\n%s", in.logs())
+	return time.Time{}
+}
+
+func (e *env) assertNothingWrittenAfter(fenced time.Time) {
+	e.t.Helper()
+	if n := e.count("SELECT count(*) FROM inbox WHERE account_id = $1 AND received_at >= $2", e.acct.AccountID, fenced); n != 0 {
+		e.t.Fatalf("%d inbox rows written after the fence closed at %v", n, fenced)
+	}
+	if n := e.count("SELECT count(*) FROM device_store WHERE account_id = $1 AND updated_at >= $2", e.acct.AccountID, fenced); n != 0 {
+		e.t.Fatalf("%d device-store rows written after the fence closed at %v", n, fenced)
 	}
 }
 
@@ -410,6 +440,7 @@ func TestLeaseStolenDuringTheDrainWritesNothingAndFails(t *testing.T) {
 	if !errors.Is(err, ErrLeaseLost) {
 		t.Fatalf("Run = %v, want ErrLeaseLost\n%s", err, in.logs())
 	}
+	e.assertNothingWrittenAfter(in.fencedAt())
 	time.Sleep(500 * time.Millisecond)
 	if got := len(e.inbox()); got != rows {
 		t.Fatalf("inbox rows %d at the drain, %d after the lease was lost", rows, got)
