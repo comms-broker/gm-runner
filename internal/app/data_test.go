@@ -312,3 +312,26 @@ func TestLogoutEmptiesTheDeviceStore(t *testing.T) {
 		t.Fatal("the drain wrote the device store after a logout")
 	}
 }
+
+func TestUnpairingByThePhoneEmptiesTheDeviceStore(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.script(map[string]any{"pair": map[string]any{"outcome": "success", "delay_ms": 100}, "steps": []any{
+		conversation("1001", false, true, alice),
+		map[string]any{"wait_ms": 800},
+		map[string]any{"stop": "logged_out"},
+	}})
+	in := e.start()
+	if got := in.pairQR(); got[len(got)-1].GetSucceeded() == nil {
+		t.Fatalf("pairing %v", got)
+	}
+	eventually(t, "the session and direct-chat rows", func() bool { return e.deviceRows() >= 2 })
+	in.waitState(runnerv1.EngineState_ENGINE_STATE_DISCONNECTED, runnerv1.DisconnectReason_DISCONNECT_REASON_LOGGED_OUT)
+	eventually(t, "the device store to be emptied", func() bool { return e.deviceRows() == 0 })
+	if err := in.stop(); err != nil {
+		t.Fatal(err)
+	}
+	if e.deviceRows() != 0 {
+		t.Fatal("the drain wrote the device store after the phone unpaired")
+	}
+}
