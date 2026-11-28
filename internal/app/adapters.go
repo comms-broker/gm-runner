@@ -59,6 +59,7 @@ func newInboxMetrics(reg *metrics.Registry, log *slog.Logger) inboxMetrics {
 }
 
 func (m inboxMetrics) Refused(reason string) {
+	m.refused.With(reason).Inc()
 	m.log.Warn("inbox write refused, the event stays unacknowledged", slog.String("event", "inbox_refused"), slog.String("reason", reason))
 }
 
