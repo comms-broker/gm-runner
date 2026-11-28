@@ -348,3 +348,32 @@ func TestLeaseStolenDuringTheDrainWritesNothingAndFails(t *testing.T) {
 		t.Fatal("the loser released the thief's lease")
 	}
 }
+
+func TestDrainWithAStuckInboxEndsWithinTheTimeout(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	steps := []any{conversation("1001", false, true, alice)}
+	for i := range 400 {
+		steps = append(steps, message("1001", fmt.Sprintf("m-%d", i), alice, "text"))
+	}
+	script := pairedScript(steps...)
+	script["interval_ms"] = 25
+	e.script(script)
+	const timeout = 5 * time.Second
+	e.vars["CB_DRAIN_TIMEOUT"] = timeout.String()
+	in := e.start()
+	in.waitState(runnerv1.EngineState_ENGINE_STATE_CONNECTED, 0)
+	eventually(t, "rows to flow", func() bool { return len(e.inbox()) >= 5 })
+	e.stallInbox()
+	time.Sleep(300 * time.Millisecond)
+	began := time.Now()
+	if err := in.stop(); err != nil {
+		t.Fatalf("Run = %v\n%s", err, in.logs())
+	}
+	if took := time.Since(began); took > timeout+time.Second {
+		t.Fatalf("the drain took %v with CB_DRAIN_TIMEOUT=%v\n%s", took, timeout, in.logs())
+	}
+	if in.logLines("drain_timeout") != 1 || !strings.Contains(in.logs(), `"clean":false`) {
+		t.Fatalf("drain log:\n%s", in.logs())
+	}
+}

@@ -130,8 +130,8 @@ type runner struct {
 	http      *httpd.Server
 	serveErr  chan error
 
-	stopServers func()
-	stopTracing func()
+	stopServers func(ctx context.Context)
+	stopTracing func(ctx context.Context)
 	stopBacklog func()
 	flushEvents func(ctx context.Context)
 }
@@ -365,15 +365,19 @@ func (r *runner) startListeners(c *cleanup) error {
 		otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) {
 			r.log.Warn("trace export failed", slog.String("event", "trace_export_failed"), slog.String("error", err.Error()))
 		}))
-		stopTracing := once(func() {
+		var traceOnce sync.Once
+		r.stopTracing = func(ctx context.Context) {
+			traceOnce.Do(func() {
+				if err := tr.shutdown(ctx); err != nil {
+					r.log.Warn("traces not flushed", slog.String("event", "trace_flush"), slog.String("error", err.Error()))
+				}
+			})
+		}
+		c.push(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
 			defer cancel()
-			if err := tr.shutdown(ctx); err != nil {
-				r.log.Warn("traces not flushed", slog.String("event", "trace_flush"), slog.String("error", err.Error()))
-			}
+			r.stopTracing(ctx)
 		})
-		c.push(stopTracing)
-		r.stopTracing = stopTracing
 	}
 	gs, err := rpc.New(rpc.Options{
 		Engine:         r.ref,
@@ -420,22 +424,22 @@ func (r *runner) startListeners(c *cleanup) error {
 		}
 	})
 	r.log.Info("listening", slog.String("event", "listening"), slog.String("grpc_addr", gl.Addr().String()), slog.String("health_addr", hl.Addr().String()))
-	stopGRPC := once(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), rpc.DefaultDrainGrace)
-		defer cancel()
-		gs.Shutdown(ctx)
-	})
-	r.stopServers = once(func() {
-		stopGRPC()
+	var stopOnce sync.Once
+	r.stopServers = func(ctx context.Context) {
+		stopOnce.Do(func() {
+			gs.Shutdown(ctx)
+			_ = hs.Shutdown(ctx)
+			wg.Wait()
+			if r.stopTracing != nil {
+				r.stopTracing(ctx)
+			}
+		})
+	}
+	c.push(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
 		defer cancel()
-		_ = hs.Shutdown(ctx)
-		wg.Wait()
-		if r.stopTracing != nil {
-			r.stopTracing()
-		}
+		r.stopServers(ctx)
 	})
-	c.push(r.stopServers)
 	return nil
 }
 
@@ -623,9 +627,9 @@ func (r *runner) leaseLost(eng *engine.Engine, cause error) error {
 	r.fence.close()
 	eng.Stop()
 	r.log.Error("the lease ended, the session is closed", slog.String("event", "lease_lost"), slog.String("error", cause.Error()))
-	r.stopServers()
 	ctx, cancel := context.WithTimeout(context.Background(), failFlushWindow)
 	defer cancel()
+	r.stopServers(ctx)
 	r.flushEvents(ctx)
 	return cause
 }
@@ -634,7 +638,7 @@ func (r *runner) drainIdle() error {
 	ctx, cancel := context.WithTimeout(context.Background(), r.cfg.DrainTimeout())
 	defer cancel()
 	r.log.Info("draining before the lease was acquired", slog.String("event", "drain"))
-	r.stopServers()
+	r.stopServers(ctx)
 	r.flushEvents(ctx)
 	if r.store != nil {
 		r.store.Close()
@@ -651,6 +655,7 @@ func (r *runner) drain(eng *engine.Engine, saver *sessionSaver, l *lease, stopKe
 	clean := true
 	if err := eng.Drain(ctx); err != nil {
 		clean = false
+		r.fence.close()
 		r.log.Warn("events still in flight at the drain deadline", slog.String("event", "drain_timeout"), slog.Int("pending", eng.Pending()))
 	}
 	r.grpc.Shutdown(ctx)
@@ -684,7 +689,7 @@ func (r *runner) drain(eng *engine.Engine, saver *sessionSaver, l *lease, stopKe
 	}
 	eng.Stop()
 	r.flushEvents(ctx)
-	r.stopServers()
+	r.stopServers(ctx)
 	r.stopBacklog()
 	r.store.Close()
 	r.log.Info("drained", slog.String("event", "drained"), slog.Bool("clean", clean), slog.Duration("took", r.deps.now().Sub(started)))
