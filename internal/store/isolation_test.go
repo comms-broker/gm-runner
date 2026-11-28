@@ -3,6 +3,7 @@ package store_test
 import (
 	"bytes"
 	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -76,8 +77,11 @@ func TestIsolationWithMismatchedIDs(t *testing.T) {
 	}{
 		{"own account under another tenant", w.b1.TenantID, w.a1.AccountID},
 		{"another tenant's account under own tenant", w.a1.TenantID, w.b1.AccountID},
+		{"another account of the same tenant", w.a2.TenantID, w.a2.AccountID},
+		{"another tenant's account under its tenant", w.b1.TenantID, w.b1.AccountID},
 		{"unknown account", w.a1.TenantID, testdb.NewAccountID(t)},
 	}
+	before := deviceRows(t, w)
 	w.f1.store.Close()
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -110,7 +114,32 @@ func TestIsolationWithMismatchedIDs(t *testing.T) {
 			if err := f.kv.Delete(ctx, "sessions", []byte("same-name")); err != nil {
 				t.Fatal(err)
 			}
+			saw := false
+			if err := f.kv.Update(ctx, "sessions", []byte("same-name"), func(_ []byte, ok bool) ([]byte, error) {
+				saw = saw || ok
+				return []byte("overwritten"), nil
+			}); err == nil || saw {
+				t.Fatalf("update: saw a row=%v err=%v", saw, err)
+			}
+			if _, ok, err := f.kv.Session().Load(ctx); err != nil || ok {
+				t.Fatalf("session load: ok=%v err=%v", ok, err)
+			}
+			if err := f.kv.Session().Save(ctx, []byte("blob")); err == nil {
+				t.Fatal("session save succeeded")
+			}
+			if err := f.kv.State().Update(ctx, "name", func(_ []byte, ok bool) ([]byte, error) {
+				saw = saw || ok
+				return []byte("v"), nil
+			}); err == nil || saw {
+				t.Fatalf("state update: saw a row=%v err=%v", saw, err)
+			}
+			if prev, _, err := f.kv.DirectChats().Swap(ctx, "participant", "conversation"); err == nil || prev != "" {
+				t.Fatalf("swap: previous %q err=%v", prev, err)
+			}
 		})
+	}
+	if after := deviceRows(t, w); !reflect.DeepEqual(before, after) {
+		t.Fatal("an operation with mismatched ids changed device_store rows")
 	}
 	var rows, inbox int
 	if err := w.a1.Superuser.QueryRow(ctx, "SELECT (SELECT count(*) FROM device_store WHERE account_id IN ($1, $2, $3)), (SELECT count(*) FROM inbox WHERE account_id IN ($1, $2, $3))",
@@ -120,6 +149,20 @@ func TestIsolationWithMismatchedIDs(t *testing.T) {
 	if rows != 3 || inbox != 3 {
 		t.Fatalf("device_store %d rows, inbox %d rows, want 3 and 3", rows, inbox)
 	}
+}
+
+func deviceRows(t *testing.T, w *world) [][]byte {
+	t.Helper()
+	rows, err := w.a1.Superuser.Query(ctxT(t), "SELECT account_id || bucket || encode(key, 'hex') || encode(value, 'hex') || updated_at::text FROM device_store WHERE account_id IN ($1, $2, $3) ORDER BY 1",
+		w.a1.AccountID, w.a2.AccountID, w.b1.AccountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := pgx.CollectRows(rows, pgx.RowTo[[]byte])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
 }
 
 func TestIsolationInRawSQL(t *testing.T) {
