@@ -34,6 +34,20 @@ jobs:
       - name: Test with the race detector
         run: make test
 
+  conformance:
+    name: conformance suite (binary mode)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+      - name: Run the conformance suite against the binary
+        run: make conformance
+
   lint:
     name: golangci-lint
     runs-on: ubuntu-24.04
@@ -98,7 +112,7 @@ jobs:
   ci:
     name: ci
     if: always()
-    needs: [test, lint, proto-check, govulncheck, image]
+    needs: [test, conformance, lint, proto-check, govulncheck, image]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
