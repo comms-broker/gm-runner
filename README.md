@@ -109,7 +109,7 @@ libgm sends some traffic by itself that cannot be turned off: acknowledgements o
 | `connected`, `paired` | 1 while connected or paired |
 | `engine_state{state,reason}` | 1 for the current state and disconnect reason |
 | `inbox_backlog` | inbox rows not yet taken by the reader, every 30 seconds |
-| `ingest_refused_total{reason}` | events refused and left unacknowledged, by the inbox writer's cause (`backlog_full`, `store_error`) and by the engine (`sink` for every refusal of the writer, `owner_check`, `stopping`), or dropped (`too_large`, `invalid`) |
+| `ingest_refused_total{reason}` | events refused and left unacknowledged, each counted once under one cause: the inbox writer's (`backlog_full`, `store_error`), the lease fence's (`fenced`), or the engine's (`owner_check`, `stopping`, `sink` for a sink that panicked); also events dropped (`too_large`, `invalid`) |
 | `ingest_dropped_total{reason}` | payloads the client dropped on purpose |
 | `send_total{outcome}` | `Send` calls by outcome |
 | `starts_total` | starts of the protocol session |

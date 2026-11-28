@@ -45,13 +45,15 @@ func (f *fence) do(write func() error) error {
 	return write()
 }
 
-func (f *fence) sink(handle func(engine.Event) bool) func(engine.Event) bool {
+func (f *fence) sink(handle func(engine.Event) bool, fenced func()) func(engine.Event) bool {
 	return func(ev engine.Event) bool {
 		taken := false
-		_ = f.do(func() error {
+		if err := f.do(func() error {
 			taken = handle(ev)
 			return nil
-		})
+		}); err != nil {
+			fenced()
+		}
 		return taken
 	}
 }

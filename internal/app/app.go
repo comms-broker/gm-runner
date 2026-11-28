@@ -576,11 +576,12 @@ func (r *runner) serve(ctx context.Context, c *cleanup, l *lease) error {
 	if err := r.restoreBudget(ctx); err != nil {
 		return err
 	}
+	im := newInboxMetrics(r.reg, r.log)
 	writer, err := inbox.New(inbox.Options{
 		Sealer:   r.inboxKey,
 		Appender: inboxAppender{store: r.store},
 		Links:    links.New(directChats{chats: r.kv.DirectChats()}),
-		Metrics:  newInboxMetrics(r.reg, r.log),
+		Metrics:  im,
 		Timeout:  InboxTimeout,
 		Context:  r.fence.ctx,
 	})
@@ -591,7 +592,7 @@ func (r *runner) serve(ctx context.Context, c *cleanup, l *lease) error {
 	if err != nil {
 		return fmt.Errorf("app: notifier: %w", err)
 	}
-	eng, err := engine.New(engine.Options{Client: client, Owner: r.owner(), Notifier: tee, Sink: r.fence.sink(writer.Handle), Logger: r.log, Metrics: r.reg})
+	eng, err := engine.New(engine.Options{Client: client, Owner: r.owner(), Notifier: tee, Sink: r.fence.sink(writer.Handle, im.Fenced), Logger: r.log, Metrics: r.reg})
 	if err != nil {
 		return fmt.Errorf("app: engine: %w", err)
 	}

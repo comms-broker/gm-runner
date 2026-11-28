@@ -519,7 +519,7 @@ func (e *Engine) onClientEvent(ev Event) (taken bool) {
 
 const (
 	refusedOwnerCheck = "owner_check"
-	refusedSink       = "sink"
+	refusedSinkPanic  = "sink"
 	refusedStopping   = "stopping"
 )
 
@@ -540,9 +540,9 @@ func (e *Engine) deliverData(ev Event) bool {
 		return nil
 	}); err != nil {
 		ok = false
+		e.refusedTotal.With(refusedSinkPanic).Inc()
 	}
 	if !ok {
-		e.refusedTotal.With(refusedSink).Inc()
 		e.post(e.sinkRefused)
 	}
 	return ok

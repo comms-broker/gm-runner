@@ -49,6 +49,8 @@ func (d directChats) Swap(ctx context.Context, participantID, conversationID str
 	return d.chats.Swap(ctx, participantID, conversationID)
 }
 
+const reasonFenced = "fenced"
+
 type inboxMetrics struct {
 	refused *metrics.CounterVec
 	log     *slog.Logger
@@ -64,6 +66,11 @@ func (m inboxMetrics) Refused(reason string) {
 }
 
 func (m inboxMetrics) Dropped(reason string) { m.refused.With(reason).Inc() }
+
+func (m inboxMetrics) Fenced() {
+	m.refused.With(reasonFenced).Inc()
+	m.log.Warn("event refused after the lease ended, it stays unacknowledged", slog.String("event", "inbox_refused"), slog.String("reason", reasonFenced))
+}
 
 type engineRef struct {
 	e     atomic.Pointer[engine.Engine]

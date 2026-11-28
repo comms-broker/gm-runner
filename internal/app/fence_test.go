@@ -128,14 +128,14 @@ func TestFenceCloseWaitsNoLongerThanTheWriteDeadline(t *testing.T) {
 
 func TestFenceSinkAcknowledgesNothingOnceClosed(t *testing.T) {
 	f := newFence(time.Now, time.Minute)
-	calls := 0
-	sink := f.sink(func(engine.Event) bool { calls++; return true })
-	if !sink(engine.Message{}) {
-		t.Fatal("open fence refused an event")
+	calls, fenced := 0, 0
+	sink := f.sink(func(engine.Event) bool { calls++; return true }, func() { fenced++ })
+	if !sink(engine.Message{}) || fenced != 0 {
+		t.Fatalf("open fence refused an event, %d counted as fenced", fenced)
 	}
 	f.close(context.Background())
-	if sink(engine.Message{}) || calls != 1 {
-		t.Fatalf("closed fence took an event, %d handler calls", calls)
+	if sink(engine.Message{}) || calls != 1 || fenced != 1 {
+		t.Fatalf("closed fence took an event, %d handler calls, %d counted as fenced", calls, fenced)
 	}
 }
 
@@ -196,7 +196,7 @@ func hammerAStolenLease(t *testing.T, iterations int) {
 		sink := f.sink(func(ev engine.Event) bool {
 			began.Add(1)
 			return w.Handle(ev)
-		})
+		}, func() {})
 		held := runAsync(func() error { return l.hold(context.Background(), f) })
 		stop := make(chan struct{})
 		var wg sync.WaitGroup

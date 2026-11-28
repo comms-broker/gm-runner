@@ -291,6 +291,14 @@ func TestIngestCounters(t *testing.T) {
 	h.sink.setAccept(false)
 	h.c.emit(engine.Message{Chat: chat(t, "1"), ID: "m1"})
 	h.flush()
+	if text := metricsText(t, h); strings.Contains(text, `reason="sink"`) {
+		t.Fatalf("a refusal the sink accounts for itself was counted by the engine too:\n%s", text)
+	}
+	h.sink.mu.Lock()
+	h.sink.panics = true
+	h.sink.mu.Unlock()
+	h.c.emit(engine.Message{Chat: chat(t, "1"), ID: "m2"})
+	h.flush()
 	text := metricsText(t, h)
 	for _, want := range []string{
 		`commsbroker_runner_ingest_refused_total{reason="owner_check"} 1`,
