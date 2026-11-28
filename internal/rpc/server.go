@@ -48,6 +48,7 @@ type Options struct {
 	MaxConcurrentStreams uint32
 	DrainGrace           time.Duration
 	Now                  func() time.Time
+	ServerOptions        []grpc.ServerOption
 }
 
 type Server struct {
@@ -67,17 +68,18 @@ func New(o Options) (*Server, error) {
 		streams = DefaultMaxConcurrentStreams
 	}
 	auth := newAuthenticator(o.Token)
-	gs := grpc.NewServer(
+	opts := append([]grpc.ServerOption{
 		grpc.MaxRecvMsgSize(MaxRecvMsgBytes),
 		grpc.MaxSendMsgSize(MaxSendMsgBytes),
 		grpc.MaxHeaderListSize(MaxHeaderListBytes),
 		grpc.MaxConcurrentStreams(streams),
-		grpc.ConnectionTimeout(10*time.Second),
+		grpc.ConnectionTimeout(10 * time.Second),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 20 * time.Second, PermitWithoutStream: true}),
 		grpc.KeepaliveParams(keepalive.ServerParameters{MaxConnectionIdle: 15 * time.Minute, Time: time.Minute, Timeout: 20 * time.Second}),
 		grpc.ChainUnaryInterceptor(recoverUnary, auth.unary),
 		grpc.ChainStreamInterceptor(recoverStream, auth.stream),
-	)
+	}, o.ServerOptions...)
+	gs := grpc.NewServer(opts...)
 	runnerv1.RegisterRunnerServiceServer(gs, svc)
 	hs := health.NewServer()
 	hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
