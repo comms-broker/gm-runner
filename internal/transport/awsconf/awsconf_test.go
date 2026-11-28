@@ -131,3 +131,34 @@ func TestEndpointPrecedence(t *testing.T) {
 		t.Fatalf("explicit endpoint not preferred: explicit=%d service=%d", explicit.Requests(), service.Requests())
 	}
 }
+
+type countingTransport struct {
+	base  http.RoundTripper
+	calls int
+}
+
+func (c *countingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	c.calls++
+	return c.base.RoundTrip(r)
+}
+
+func TestCallerHTTPClientIsUsed(t *testing.T) {
+	srv := awstest.New()
+	defer srv.Close()
+	tr := &countingTransport{base: &http.Transport{}}
+	cfg := awsconf.Config{
+		Region:      "eu-central-1",
+		BusName:     "b",
+		Endpoints:   awsconf.Endpoints{EventBridge: srv.URL()},
+		Credentials: credentials.NewStaticCredentialsProvider("a", "b", ""),
+		HTTPClient:  &http.Client{Transport: tr},
+		MaxAttempts: 1,
+	}
+	ev := transport.Event{Source: "gm.runner", DetailType: "t", Detail: []byte(`{}`)}
+	if err := bus.New(awsconf.New(cfg)).Put(context.Background(), ev); err != nil {
+		t.Fatal(err)
+	}
+	if tr.calls != 1 || srv.Requests() != 1 {
+		t.Fatalf("the caller's client sent %d requests, the server saw %d", tr.calls, srv.Requests())
+	}
+}

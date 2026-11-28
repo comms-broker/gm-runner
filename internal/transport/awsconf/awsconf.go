@@ -25,6 +25,7 @@ type Config struct {
 	BusName     string
 	Endpoints   Endpoints
 	Credentials aws.CredentialsProvider
+	HTTPClient  aws.HTTPClient
 	MaxAttempts int
 }
 
@@ -83,7 +84,11 @@ func (c *Clients) loadLocked(ctx context.Context) (aws.Config, error) {
 	if c.base != nil {
 		return *c.base, nil
 	}
-	opts := []func(*config.LoadOptions) error{config.WithHTTPClient(newHTTPClient())}
+	var httpClient aws.HTTPClient = newHTTPClient()
+	if c.cfg.HTTPClient != nil {
+		httpClient = c.cfg.HTTPClient
+	}
+	opts := []func(*config.LoadOptions) error{config.WithHTTPClient(httpClient)}
 	if c.cfg.Region != "" {
 		opts = append(opts, config.WithRegion(c.cfg.Region))
 	}
