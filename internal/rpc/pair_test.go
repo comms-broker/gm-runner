@@ -133,8 +133,9 @@ func TestPairUsesTheNotifiedExpiryOfTheFirstPayload(t *testing.T) {
 	h := newHarness(t, nil)
 	exp := time.Unix(1700000555, 0)
 	h.eng.pairQR = func(context.Context) (string, error) {
+		h.pairing.PairingQR(qrSecond, exp)
+		h.pairing.PairingRejected(engine.RejectAborted)
 		h.pairing.PairingQR(qrFirst, exp)
-		h.pairing.PairingRejected(engine.RejectFailed)
 		return qrFirst, nil
 	}
 	stream, err := h.client.Pair(testCtx(t), qrRequest())
@@ -148,7 +149,107 @@ func TestPairUsesTheNotifiedExpiryOfTheFirstPayload(t *testing.T) {
 	h.pairing.PairingRejected(engine.RejectOwnerMismatch)
 	rest, err := recvAll(t, stream)
 	if err != nil || len(rest) != 1 || rest[0].GetRejected().GetReason() != runnerv1.PairRejection_PAIR_REJECTION_OWNER_MISMATCH {
-		t.Fatalf("an outcome from before the payload was not discarded: %v, %v", rest, err)
+		t.Fatalf("an earlier attempt's payload or outcome was not discarded: %v, %v", rest, err)
+	}
+}
+
+func TestPairKeepsNotificationsThatPrecedeTheReturnedPayload(t *testing.T) {
+	exp1, exp2 := time.Unix(1700000111, 0), time.Unix(1700000222, 0)
+	cases := []struct {
+		name   string
+		notify func(p *rpc.Pairing)
+		later  func(p *rpc.Pairing)
+		want   []string
+	}{
+		{
+			name:   "success before the payload returned",
+			notify: func(p *rpc.Pairing) { p.PairingSucceeded("15550100001") },
+			want:   []string{"qr:" + qrFirst, "succeeded:15550100001"},
+		},
+		{
+			name:   "success after an earlier attempt's rejection",
+			notify: func(p *rpc.Pairing) { p.PairingRejected(engine.RejectAborted); p.PairingSucceeded("15550100001") },
+			want:   []string{"qr:" + qrFirst, "succeeded:15550100001"},
+		},
+		{
+			name:   "refresh before the payload returned",
+			notify: func(p *rpc.Pairing) { p.PairingQR(qrFirst, exp1); p.PairingQR(qrSecond, exp2) },
+			later:  func(p *rpc.Pairing) { p.PairingRejected(engine.RejectTimeout) },
+			want:   []string{"qr:" + qrFirst, "qr:" + qrSecond, "rejected:PAIR_REJECTION_TIMEOUT"},
+		},
+		{
+			name:   "refresh after an earlier attempt's rejection",
+			notify: func(p *rpc.Pairing) { p.PairingRejected(engine.RejectAborted); p.PairingQR(qrSecond, exp2) },
+			later:  func(p *rpc.Pairing) { p.PairingSucceeded("15550100001") },
+			want:   []string{"qr:" + qrFirst, "qr:" + qrSecond, "succeeded:15550100001"},
+		},
+		{
+			name:   "rejection after the payload was notified",
+			notify: func(p *rpc.Pairing) { p.PairingQR(qrFirst, exp1); p.PairingRejected(engine.RejectFailed) },
+			want:   []string{"qr:" + qrFirst, "rejected:PAIR_REJECTION_ENGINE_ERROR"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, func(o *rpc.Options) { o.PairTimeout = 2 * time.Second })
+			h.eng.pairQR = func(context.Context) (string, error) {
+				tc.notify(h.pairing)
+				return qrFirst, nil
+			}
+			stream, err := h.client.Pair(testCtx(t), qrRequest())
+			if err != nil {
+				t.Fatal(err)
+			}
+			qrs := 0
+			for _, w := range tc.want {
+				if strings.HasPrefix(w, "qr:") {
+					qrs++
+				}
+			}
+			var got []string
+			for {
+				r, err := stream.Recv()
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				switch {
+				case r.GetQr() != nil:
+					got = append(got, "qr:"+r.GetQr().GetPayload())
+					if len(got) == qrs && tc.later != nil {
+						tc.later(h.pairing)
+					}
+				case r.GetSucceeded() != nil:
+					got = append(got, "succeeded:"+r.GetSucceeded().GetIdentity())
+				default:
+					got = append(got, "rejected:"+r.GetRejected().GetReason().String())
+				}
+			}
+			if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPairTimeoutReportsAPairingTheEngineCompleted(t *testing.T) {
+	h := newHarness(t, func(o *rpc.Options) { o.PairTimeout = 50 * time.Millisecond })
+	h.eng.pairQR = func(context.Context) (string, error) {
+		h.eng.setStatus(rpc.StatusView{State: engine.StateConnecting, Paired: true, Identity: "15550100001"})
+		return qrFirst, nil
+	}
+	stream, err := h.client.Pair(testCtx(t), qrRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := recvAll(t, stream)
+	if err != nil || len(got) != 2 || got[1].GetSucceeded().GetIdentity() != "15550100001" {
+		t.Fatalf("got %v, %v", got, err)
+	}
+	if h.eng.cancelCount() != 0 {
+		t.Fatal("a completed pairing was cancelled")
 	}
 }
 

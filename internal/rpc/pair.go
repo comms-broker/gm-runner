@@ -78,16 +78,32 @@ type pairOutcome struct {
 	reason    runnerv1.PairRejection
 }
 
+const maxEarlyNotes = 8
+
+type pairNote struct {
+	secret    string
+	expiresAt time.Time
+	outcome   *pairOutcome
+}
+
 type pairWaiter struct {
 	emoji  bool
 	signal chan struct{}
 
 	mu        sync.Mutex
 	armed     bool
+	early     []pairNote
 	secret    string
 	expiresAt time.Time
 	fresh     bool
 	outcome   *pairOutcome
+}
+
+func (w *pairWaiter) note(n pairNote) {
+	if len(w.early) == maxEarlyNotes {
+		w.early = append(w.early[:0], w.early[1:]...)
+	}
+	w.early = append(w.early, n)
 }
 
 func (w *pairWaiter) offerSecret(secret string, expiresAt time.Time) {
@@ -95,6 +111,11 @@ func (w *pairWaiter) offerSecret(secret string, expiresAt time.Time) {
 		return
 	}
 	w.mu.Lock()
+	if !w.armed {
+		w.note(pairNote{secret: secret, expiresAt: expiresAt})
+		w.mu.Unlock()
+		return
+	}
 	w.secret, w.expiresAt, w.fresh = secret, expiresAt, true
 	w.mu.Unlock()
 	w.wake()
@@ -102,7 +123,12 @@ func (w *pairWaiter) offerSecret(secret string, expiresAt time.Time) {
 
 func (w *pairWaiter) offerOutcome(o pairOutcome) {
 	w.mu.Lock()
-	if !w.armed || w.outcome != nil {
+	if !w.armed {
+		w.note(pairNote{outcome: &o})
+		w.mu.Unlock()
+		return
+	}
+	if w.outcome != nil {
 		w.mu.Unlock()
 		return
 	}
@@ -123,10 +149,23 @@ func (w *pairWaiter) arm(first string) time.Time {
 	defer w.mu.Unlock()
 	w.armed = true
 	var exp time.Time
-	if w.secret == first {
-		exp = w.expiresAt
+	current := false
+	w.secret, w.fresh = first, false
+	for _, n := range w.early {
+		switch {
+		case w.outcome != nil:
+		case n.outcome != nil && (n.outcome.succeeded || current):
+			w.outcome = n.outcome
+		case n.outcome != nil:
+			exp, w.secret, w.fresh = time.Time{}, first, false
+		case n.secret == first:
+			current = true
+			exp, w.secret, w.fresh = n.expiresAt, first, false
+		default:
+			w.secret, w.expiresAt, w.fresh = n.secret, n.expiresAt, true
+		}
 	}
-	w.secret, w.expiresAt, w.fresh = first, exp, false
+	w.early = nil
 	return exp
 }
 
@@ -195,6 +234,9 @@ func (s *service) pair(stream grpc.ServerStreamingServer[runnerv1.PairResponse],
 			s.logPair(method, "stream_closed")
 			return status.FromContextError(ctx.Err()).Err()
 		case <-timeout.C:
+			if st := s.opts.Engine.Status(); st.Paired {
+				return s.finish(stream, method, pairOutcome{succeeded: true, identity: st.Identity})
+			}
 			s.opts.Engine.CancelPair()
 			return s.finish(stream, method, pairOutcome{reason: runnerv1.PairRejection_PAIR_REJECTION_TIMEOUT})
 		case r := <-started:
