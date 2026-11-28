@@ -28,7 +28,7 @@ func testIngestOrder(t *testing.T, w *world) {
 	a.waitRows(t, waitDefault, len(sc.Inbox))
 	rows := a.rows(t, 0)
 	got := a.openRows(t, rows)
-	checkEnvelopes(t, got, sc.Inbox)
+	w.checkEnvelopes(t, got, sc.Inbox)
 	chats := map[string]bool{}
 	for _, row := range got {
 		m := row.env.GetMessage()
@@ -55,7 +55,7 @@ func testEditRevoke(t *testing.T, w *world) {
 	a, _, sc := w.paired(t, Plan{Steps: []Step{{Changes: true}}}, startOptions{})
 	a.waitRows(t, waitDefault, len(sc.Inbox))
 	got := a.envelopes(t)
-	checkEnvelopes(t, got, sc.Inbox)
+	w.checkEnvelopes(t, got, sc.Inbox)
 	kinds := map[runnerv1.MessageKind]bool{}
 	for _, row := range got {
 		m := row.env.GetMessage()
@@ -73,7 +73,7 @@ func testRekey(t *testing.T, w *world) {
 	a, _, sc := w.paired(t, Plan{Steps: []Step{{IdentityLink: true}}}, startOptions{})
 	a.waitRows(t, waitDefault, len(sc.Inbox))
 	got := a.envelopes(t)
-	checkEnvelopes(t, got, sc.Inbox)
+	w.checkEnvelopes(t, got, sc.Inbox)
 	links := 0
 	for _, row := range got {
 		if row.env.GetIdentity() != nil {
@@ -91,6 +91,11 @@ func (a *Account) fillBacklog(t testing.TB) {
 	t.Helper()
 	n := backlogCap - a.count(t, `SELECT count(*) FROM inbox WHERE account_id = $1 AND NOT quarantined`, a.ID)
 	a.super(t, `INSERT INTO inbox (tenant_id, account_id, payload) SELECT $1, $2, $3 FROM generate_series(1, $4)`, a.Tenant, a.ID, fillerPayload, n)
+}
+
+func (a *Account) freeBacklog(t testing.TB, n int) {
+	t.Helper()
+	a.super(t, `DELETE FROM inbox WHERE seq IN (SELECT seq FROM inbox WHERE account_id = $1 AND payload = $2 ORDER BY seq DESC LIMIT $3)`, a.ID, fillerPayload, n)
 }
 
 func (a *Account) clearBacklog(t testing.TB) {
@@ -123,14 +128,16 @@ func testBacklogCap(t *testing.T, w *world) {
 	if v := r.metrics()[refusedBacklog]; v != 0 {
 		t.Errorf("%s = %v inside the retry window, want 0", refusedBacklog, v)
 	}
-	a.clearBacklog(t)
-	eventually(t, waitDefault, "the first events after the backlog drained", func() (bool, string) {
+	a.freeBacklog(t, sc.Marks[0])
+	eventually(t, waitDefault, "the first events in the room freed in the backlog", func() (bool, string) {
 		n := len(a.runnerRows(t))
 		return n >= sc.Marks[0], fmt.Sprintf("%d rows", n)
 	})
-	a.fillBacklog(t)
 	filled := time.Now()
-	checkEnvelopes(t, a.runnerRows(t), sc.Inbox[:sc.Marks[0]])
+	if n := a.count(t, `SELECT count(*) FROM inbox WHERE account_id = $1 AND NOT quarantined`, a.ID); n != backlogCap {
+		t.Fatalf("the backlog holds %d rows once the first events are in, want the cap of %d", n, backlogCap)
+	}
+	w.checkEnvelopes(t, a.runnerRows(t), sc.Inbox[:sc.Marks[0]])
 
 	b, _, scb := w.paired(t, Plan{Steps: []Step{{Messages: 5}}}, startOptions{})
 	b.waitRows(t, waitDefault, len(scb.Inbox))
@@ -146,7 +153,9 @@ func testBacklogCap(t *testing.T, w *world) {
 		}
 		return v > 0, fmt.Sprintf("%s = %v", refusedBacklog, v)
 	})
-	if st, err := r.state(); err != nil || st.GetState() != runnerv1.EngineState_ENGINE_STATE_CONNECTED {
+	if w.p.Capabilities.ReconnectsAfterRefusal {
+		r.waitConnected(connectTimeout)
+	} else if st, err := r.state(); err != nil || st.GetState() != runnerv1.EngineState_ENGINE_STATE_CONNECTED {
 		t.Errorf("after a refusal the state is %s, %v; want connected", describeStatus(st), err)
 	}
 	a.clearBacklog(t)
@@ -157,7 +166,7 @@ func testBacklogCap(t *testing.T, w *world) {
 		}
 		tail := got[len(got)-2:]
 		want := sc.Inbox[len(sc.Inbox)-2:]
-		return sameEnvelope(tail[0].env, want[0]) && sameEnvelope(tail[1].env, want[1]), fmt.Sprintf("%d rows", len(got))
+		return w.sameEnvelope(tail[0].env, want[0]) && w.sameEnvelope(tail[1].env, want[1]), fmt.Sprintf("%d rows", len(got))
 	})
 }
 
@@ -180,7 +189,7 @@ func testIsolation(t *testing.T, w *world) {
 	wg.Wait()
 	for i, a := range accts {
 		a.waitRows(t, waitDefault, len(scs[i].Inbox))
-		checkEnvelopes(t, a.envelopes(t), scs[i].Inbox)
+		w.checkEnvelopes(t, a.envelopes(t), scs[i].Inbox)
 		checkDeviceStore(t, a)
 	}
 	a, b := accts[0], accts[1]

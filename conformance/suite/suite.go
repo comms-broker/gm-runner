@@ -19,6 +19,8 @@ var cases = []testCase{
 	{name: "pair", run: testPair},
 	{name: "pair rejects owner mismatch", run: testOwnerMismatch},
 	{name: "pair refusals", run: testPairRefusals},
+	{name: "pair by other methods", run: testPairOtherMethods, when: func(p Profile) bool { return len(p.OtherPairMethods) > 0 }},
+	{name: "QR refresh", run: testQRRefresh, when: func(p Profile) bool { return p.Capabilities.QRRefresh }},
 	{name: "ingest order", run: testIngestOrder},
 	{name: "edit revoke", run: testEditRevoke},
 	{name: "re-key", run: testRekey},

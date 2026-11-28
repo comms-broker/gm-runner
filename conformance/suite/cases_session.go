@@ -64,7 +64,7 @@ func testReconnectBackoff(t *testing.T, w *world) {
 		t.Parallel()
 		a, r, sc := w.paired(t, Plan{Steps: []Step{{Messages: 2}, {Disconnect: true}, {Messages: 2}}}, startOptions{})
 		a.waitRows(t, waitDefault, len(sc.Inbox))
-		checkEnvelopes(t, a.envelopes(t), sc.Inbox)
+		w.checkEnvelopes(t, a.envelopes(t), sc.Inbox)
 		var evs []event
 		eventually(t, waitDefault, "connected, connecting and connected again", func() (bool, string) {
 			evs = a.eventsSince(t, r.started)
@@ -84,7 +84,7 @@ func testReconnectBackoff(t *testing.T, w *world) {
 		dials := again.dials(connectTimeout, 3)
 		again.waitConnected(connectTimeout)
 		a.waitRows(t, waitDefault, len(sc.Inbox))
-		checkEnvelopes(t, a.envelopes(t), sc.Inbox)
+		w.checkEnvelopes(t, a.envelopes(t), sc.Inbox)
 		if n := again.metrics()[connectAttempts]; n != 3 {
 			t.Errorf("%s = %v after two failed connects and the third, want 3", connectAttempts, n)
 		}
@@ -154,7 +154,7 @@ func testStops(t *testing.T, w *world) {
 			t.Logf("Reconnect answered %s", describeStatus(resp.GetStatus()))
 			r.waitConnected(connectTimeout)
 			a.waitRows(t, waitDefault, len(sc.Inbox))
-			checkEnvelopes(t, a.envelopes(t), sc.Inbox)
+			w.checkEnvelopes(t, a.envelopes(t), sc.Inbox)
 		})
 	}
 }
@@ -288,7 +288,7 @@ func testDrain(t *testing.T, w *world) {
 	if len(prefix) >= len(sc.Inbox) {
 		t.Fatalf("the whole script was written before the drain; make it longer")
 	}
-	checkEnvelopes(t, prefix, sc.Inbox[:len(prefix)])
+	w.checkEnvelopes(t, prefix, sc.Inbox[:len(prefix)])
 	holds(t, 3*time.Second, "no inbox write after the exit", func() (bool, string) {
 		n := a.inboxCount(t)
 		return n == len(prefix), fmt.Sprintf("%d rows, %d at the exit", n, len(prefix))
@@ -299,12 +299,12 @@ func testDrain(t *testing.T, w *world) {
 		return n > len(prefix), fmt.Sprintf("%d rows", n)
 	})
 	next := a.envelopes(t)[len(prefix)]
-	if !sameEnvelope(next.env, sc.Inbox[len(prefix)]) {
+	if !w.sameEnvelope(next.env, sc.Inbox[len(prefix)]) {
 		t.Fatalf("the restarted runner's first row is %s; want the event after the %d acknowledged before the drain, %s",
 			protojson.Format(next.env), len(prefix), protojson.Format(sc.Inbox[len(prefix)]))
 	}
 	a.waitRows(t, 2*time.Minute, len(sc.Inbox))
-	checkEnvelopes(t, a.envelopes(t), sc.Inbox)
+	w.checkEnvelopes(t, a.envelopes(t), sc.Inbox)
 }
 
 func testSingleWriter(t *testing.T, w *world) {
@@ -350,7 +350,7 @@ func testSingleWriter(t *testing.T, w *world) {
 			t.Errorf("a runner that lost its lease exited 0")
 		}
 		rows := a.envelopes(t)
-		checkEnvelopes(t, rows, sc.Inbox[:min(len(rows), len(sc.Inbox))])
+		w.checkEnvelopes(t, rows, sc.Inbox[:min(len(rows), len(sc.Inbox))])
 		late := 0
 		for _, row := range rows {
 			if row.Received.After(cutoff) {

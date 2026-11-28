@@ -19,8 +19,17 @@ type Target struct {
 }
 
 type Capabilities struct {
-	History          bool
-	PhoneUnreachable bool
+	History                bool
+	PhoneUnreachable       bool
+	ReconnectsAfterRefusal bool
+	QRRefresh              bool
+}
+
+type PairVariant struct {
+	Method        runnerv1.PairMethod
+	Cookies       map[string]string
+	SecretEvent   string
+	SecretPattern *regexp.Regexp
 }
 
 type Profile struct {
@@ -36,6 +45,7 @@ type Profile struct {
 	SecretEvent           string
 	SecretPattern         *regexp.Regexp
 	UnsupportedPairMethod runnerv1.PairMethod
+	OtherPairMethods      []PairVariant
 	ExpectedNumber        string
 	WrongNumber           string
 	Identity              string
@@ -50,7 +60,8 @@ type Profile struct {
 	HistoryRequest *runnerv1.RequestHistoryRequest
 	Sensitive      []string
 
-	Script func(Plan) Scenario
+	Script       func(Plan) Scenario
+	SameEnvelope func(got, want *runnerv1.InboxEnvelope) bool
 }
 
 func (p Profile) pairRequest(method runnerv1.PairMethod, number string) (*runnerv1.PairRequest, []string) {
@@ -73,6 +84,7 @@ type Plan struct {
 type PairPlan struct {
 	Delay       time.Duration
 	OtherNumber bool
+	Refreshes   int
 }
 
 type SendPlan struct {

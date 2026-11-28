@@ -332,6 +332,87 @@ func testPairRefusals(t *testing.T, w *world) {
 	})
 }
 
+func testPairOtherMethods(t *testing.T, w *world) {
+	for _, v := range w.p.OtherPairMethods {
+		t.Run(v.Method.String(), func(t *testing.T) {
+			t.Parallel()
+			a := w.account(t, accountOptions{})
+			sc := w.p.Script(Plan{Steps: []Step{{Messages: 1}}})
+			r := a.start(t, sc, startOptions{})
+			a.addSensitive(slices.Collect(maps.Values(v.Cookies))...)
+			res := r.pairWith(&runnerv1.PairRequest{Method: v.Method, ExpectedNumber: a.Number, GoogleCookies: v.Cookies})
+			if res.err != nil || !res.succeeded() {
+				t.Fatalf("pair with %v: %s", v.Method, res)
+			}
+			if len(res.secrets) == 0 || res.secrets[0] == "" {
+				t.Fatalf("the pair stream carried no secret before succeeding: %s", res)
+			}
+			if v.SecretPattern != nil && !v.SecretPattern.MatchString(res.secrets[0]) {
+				t.Errorf("pairing secret %q does not match the method's format %s", res.secrets[0], v.SecretPattern)
+			}
+			if got := res.final.GetSucceeded().GetIdentity(); got != w.p.Identity {
+				t.Errorf("PairingSucceeded.identity = %q, want %q", got, w.p.Identity)
+			}
+			r.waitConnected(connectTimeout)
+			var evs []event
+			eventually(t, waitDefault, "pairing and connected events in order", func() (bool, string) {
+				evs = a.events(t)
+				i := 0
+				if v.SecretEvent != "" {
+					i = indexOf(evs, 0, func(e event) bool { return e.DetailType == v.SecretEvent })
+				}
+				j := indexOf(evs, max(i, 0), func(e event) bool { return e.DetailType == "pairing.succeeded" })
+				k := indexOf(evs, max(j, 0), isState("connected", ""))
+				return i >= 0 && j >= i && k > j, describeEvents(evs)
+			})
+			checkEnvelopeFields(t, a, evs)
+			for _, s := range res.secrets {
+				for _, e := range w.aws.Entries() {
+					if strings.Contains(e.Detail, s) {
+						t.Errorf("the pairing secret appears in event %s", e.Detail)
+					}
+				}
+				if w.bodies.contains(s) {
+					t.Errorf("the pairing secret appears in a recorded AWS request")
+				}
+			}
+			a.waitRows(t, waitDefault, len(sc.Inbox))
+			checkDeviceStore(t, a)
+		})
+	}
+}
+
+func testQRRefresh(t *testing.T, w *world) {
+	const refreshes = 2
+	a := w.account(t, accountOptions{})
+	r := a.start(t, w.p.Script(Plan{Pair: PairPlan{Delay: 3 * time.Second, Refreshes: refreshes}}), startOptions{})
+	res := r.pairWith(r.pairRequest(runnerv1.PairMethod_PAIR_METHOD_QR, a.Number))
+	if res.err != nil || !res.succeeded() {
+		t.Fatalf("pair by QR: %s", res)
+	}
+	distinct := map[string]bool{}
+	for i, k := range res.kinds {
+		if k != "qr" {
+			t.Fatalf("a QR pairing stream carried a %s part: %s", k, res)
+		}
+		distinct[res.secrets[i]] = true
+	}
+	if len(distinct) != refreshes+1 {
+		t.Errorf("the stream carried %d distinct QR payloads, want the first and %d refreshes: %s", len(distinct), refreshes, res)
+	}
+	eventually(t, waitDefault, "one pairing.qr event per payload", func() (bool, string) {
+		evs := a.events(t)
+		n := 0
+		for _, e := range evs {
+			if e.DetailType == "pairing.qr" {
+				n++
+			}
+		}
+		return n == refreshes+1, describeEvents(evs)
+	})
+	r.waitConnected(connectTimeout)
+}
+
 func testLogout(t *testing.T, w *world) {
 	a, r, _ := w.paired(t, Plan{Steps: []Step{{Messages: 1}}}, startOptions{})
 	ctx, cancel := r.ctx()

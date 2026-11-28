@@ -153,15 +153,20 @@ func (a *Account) envelopes(t testing.TB) []openedRow {
 	return a.openRows(t, a.rows(t, 0))
 }
 
-func sameEnvelope(got, want *runnerv1.InboxEnvelope) bool { return proto.Equal(got, want) }
+func (w *world) sameEnvelope(got, want *runnerv1.InboxEnvelope) bool {
+	if w.p.SameEnvelope != nil {
+		return w.p.SameEnvelope(got, want)
+	}
+	return proto.Equal(got, want)
+}
 
-func checkEnvelopes(t testing.TB, got []openedRow, want []*runnerv1.InboxEnvelope) {
+func (w *world) checkEnvelopes(t testing.TB, got []openedRow, want []*runnerv1.InboxEnvelope) {
 	t.Helper()
 	if len(got) != len(want) {
 		t.Errorf("%d inbox rows, want %d", len(got), len(want))
 	}
 	for i := range min(len(got), len(want)) {
-		if !sameEnvelope(got[i].env, want[i]) {
+		if !w.sameEnvelope(got[i].env, want[i]) {
 			t.Errorf("inbox row %d (seq %d):\n got %s\nwant %s", i, got[i].Seq, protojson.Format(got[i].env), protojson.Format(want[i]))
 		}
 	}

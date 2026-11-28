@@ -83,6 +83,8 @@ func (a *Account) historyObjects() int {
 	return n
 }
 
+const historyKnown = `commsbroker_runner_ingest_dropped_total{reason="history_known"}`
+
 func testHistory(t *testing.T, w *world) {
 	if !w.p.Capabilities.History {
 		_, r, _ := w.paired(t, Plan{}, startOptions{})
@@ -117,6 +119,10 @@ func testHistory(t *testing.T, w *world) {
 	r.stop()
 	again := a.start(t, sc, startOptions{})
 	again.waitConnected(connectTimeout)
+	eventually(t, waitDefault, "the redelivered notification acknowledged as known", func() (bool, string) {
+		v := again.metrics()[historyKnown]
+		return v > 0, fmt.Sprintf("%s = %v", historyKnown, v)
+	})
 	a.waitSettled(t, again, waitDefault, "the restarted runner to settle")
 	if n, o := len(a.blobs(t)), a.historyObjects(); n != 1 || o != 1 {
 		t.Errorf("after a redelivered notification: %d history_blobs rows and %d objects, want 1 and 1", n, o)
