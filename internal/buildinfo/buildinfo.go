@@ -13,7 +13,10 @@ const (
 	unknownProtocol = "unknown"
 )
 
-var Version = unreleased
+var (
+	Version = unreleased
+	Commit  = ""
+)
 
 var releaseVersion = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
 
@@ -27,7 +30,14 @@ type Info struct {
 
 func Read() Info {
 	bi, _ := debug.ReadBuildInfo()
-	return fromBuildInfo(Version, bi)
+	return withCommit(fromBuildInfo(Version, bi), Commit)
+}
+
+func withCommit(info Info, commit string) Info {
+	if commit != "" && commit != info.Revision {
+		info.Revision, info.Modified = commit, false
+	}
+	return info
 }
 
 func fromBuildInfo(version string, bi *debug.BuildInfo) Info {

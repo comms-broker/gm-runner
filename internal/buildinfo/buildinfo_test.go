@@ -81,3 +81,17 @@ func TestReadDefaults(t *testing.T) {
 		t.Fatalf("Read() = %+v, want version dev and the public source URL", got)
 	}
 }
+
+func TestLinkedCommitReplacesTheVCSRevision(t *testing.T) {
+	vcs := Info{Version: "v1.0.0", Revision: "0123", Modified: true, SourceURL: SourceURL}
+	if got := withCommit(vcs, ""); got != vcs {
+		t.Fatalf("no linked commit changed the info: %+v", got)
+	}
+	if got := withCommit(vcs, "0123"); got != vcs {
+		t.Fatalf("the same commit changed the info: %+v", got)
+	}
+	got := withCommit(Info{Version: "v1.0.0", SourceURL: SourceURL}, "abcdef")
+	if got.Revision != "abcdef" || got.Modified {
+		t.Fatalf("linked commit = %+v", got)
+	}
+}
