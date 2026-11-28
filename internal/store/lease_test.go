@@ -355,3 +355,43 @@ func TestConnectFailuresAreTransientUnlessPermanent(t *testing.T) {
 		t.Error("a cancelled connect is transient")
 	}
 }
+
+func TestDisconnectClosesEveryConnection(t *testing.T) {
+	t.Parallel()
+	acc := testdb.NewAccount(t)
+	f := newFixture(t, acc, sharedKey)
+	ctx := ctxT(t)
+	connections := func() int {
+		var n int
+		if err := acc.Superuser.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE usename = $1", acc.Role).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	use := func() {
+		if err := f.kv.Put(ctx, "b", []byte("n"), []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.store.AppendInbox(ctx, f.sealEvent(t, "e")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.store.Lease(ctx, instanceA); err != nil {
+			t.Fatal(err)
+		}
+	}
+	use()
+	if n := connections(); n != store.MaxConns {
+		t.Fatalf("%d connections in use, want %d", n, store.MaxConns)
+	}
+	f.store.Disconnect()
+	deadline := time.Now().Add(10 * time.Second)
+	for connections() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d connections after Disconnect", connections())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	use()
+	f.store.Close()
+	f.store.Disconnect()
+}

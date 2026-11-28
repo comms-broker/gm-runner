@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	PoolConns            = 2
+	PoolConns            = 1
 	MaxConns             = PoolConns + 2
 	ApplicationName      = "gm-runner"
 	InboxApplicationName = "gm-runner-inbox"
@@ -134,6 +134,16 @@ func (s *Store) Close() {
 	s.inbox.close()
 	s.aux.close()
 	s.pool.Close()
+}
+
+// Disconnect closes every connection the store holds; the next call opens what it needs again.
+func (s *Store) Disconnect() {
+	if s.closed.Load() {
+		return
+	}
+	s.inbox.close()
+	s.aux.close()
+	s.pool.Reset()
 }
 
 func (s *Store) batch() *pgx.Batch {
