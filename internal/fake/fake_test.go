@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"regexp"
 	"sync"
@@ -597,5 +598,134 @@ func TestFixtureIsAPNG(t *testing.T) {
 				t.Fatalf("fixture is not a small PNG: %d bytes, %v", len(data), err)
 			}
 		}
+	}
+}
+
+func incoming(col *collector) []engine.Message {
+	var out []engine.Message
+	for _, ev := range col.all() {
+		if m, ok := ev.(engine.Message); ok && !m.FromMe {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func TestPingIsAnsweredWithPong(t *testing.T) {
+	chat, _ := engine.NewChatID("1")
+	alice, _ := engine.ParticipantFromPhone("+15550100021")
+	c, col := newFake(t, fast(mustScript(t, `{"paired": true, "pong": true, "steps": [`+conv1+`]}`)), fake.Options{})
+	if err := c.Connect(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	col.waitData(t, 1)
+	start := time.Now()
+	if _, err := c.Send(context.Background(), engine.SendRequest{ID: "send-1", Chat: chat, Text: "ping 42"}); err != nil {
+		t.Fatal(err)
+	}
+	pong := col.waitFor(t, func(ev engine.Event) bool { m, ok := ev.(engine.Message); return ok && !m.FromMe }).(engine.Message)
+	if elapsed := time.Since(start); elapsed < 250*time.Millisecond || elapsed > 2*time.Second {
+		t.Fatalf("the pong arrived %v after the send, want about 300 ms", elapsed)
+	}
+	if pong.Text != "pong: ping 42" || pong.Chat != chat || pong.Sender != alice || pong.SenderKey != "p1" || pong.SendID != "" || pong.ID == "" || pong.Fingerprint == "" || pong.Timestamp.IsZero() || pong.Protocol != engine.ProtocolSMS {
+		t.Fatalf("pong = %+v", pong)
+	}
+	var order []bool
+	for _, ev := range col.data() {
+		if m, ok := ev.(engine.Message); ok {
+			order = append(order, m.FromMe)
+		}
+	}
+	if len(order) != 2 || !order[0] || order[1] {
+		t.Fatalf("want the echo, then the pong: from_me %v", order)
+	}
+	for i, text := range []string{"Ping", " ping", "PING me", "hello ping", "pong"} {
+		if _, err := c.Send(context.Background(), engine.SendRequest{ID: fmt.Sprintf("other-%d", i), Chat: chat, Text: text}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(600 * time.Millisecond)
+	if got := incoming(col); len(got) != 1 {
+		t.Fatalf("texts that do not start with ping were answered: %+v", got)
+	}
+}
+
+func TestNoPongWithoutASentPing(t *testing.T) {
+	chat, _ := engine.NewChatID("1")
+	ping := engine.SendRequest{ID: "send-1", Chat: chat, Text: "ping"}
+	for _, src := range []string{
+		`{"paired": true, "steps": [` + conv1 + `]}`,
+		`{"paired": true, "pong": false, "steps": [` + conv1 + `]}`,
+		`{"paired": true, "pong": true, "send": {"outcome": "rejected", "code": "failure_4"}, "steps": [` + conv1 + `]}`,
+		`{"paired": true, "pong": true, "send": {"outcome": "unknown"}, "steps": [` + conv1 + `]}`,
+		`{"paired": true, "pong": true, "send": {"outcome": "recipient_unavailable"}, "steps": [` + conv1 + `]}`,
+		`{"paired": true, "pong": true, "send": {"outcome": "not_connected"}, "steps": [` + conv1 + `]}`,
+	} {
+		c, col := newFake(t, fast(mustScript(t, src)), fake.Options{})
+		if _, err := c.Send(context.Background(), ping); !errors.Is(err, engine.ErrNotConnected) {
+			t.Fatalf("%s: Send before connecting = %v", src, err)
+		}
+		if err := c.Connect(context.Background(), 1); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = c.Send(context.Background(), ping)
+		time.Sleep(450 * time.Millisecond)
+		if got := incoming(col); len(got) != 0 {
+			t.Fatalf("%s: a ping was answered with %+v", src, got)
+		}
+	}
+	if mustScript(t, `{"steps": []}`).Pong || !mustScript(t, `{"pong": true, "steps": []}`).Pong {
+		t.Fatal("pong must be off unless the script sets it")
+	}
+}
+
+func TestPendingPongDoesNotSurviveADisconnectOrRestart(t *testing.T) {
+	chat, _ := engine.NewChatID("1")
+	src := `{"paired": true, "pong": true, "steps": [` + conv1 + `]}`
+	c, col := newFake(t, fast(mustScript(t, src)), fake.Options{})
+	if err := c.Connect(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	col.waitData(t, 1)
+	if _, err := c.Send(context.Background(), engine.SendRequest{ID: "send-1", Chat: chat, Text: "ping"}); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := c.Session()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Disconnect()
+	if err := c.Connect(context.Background(), 2); err != nil {
+		t.Fatal(err)
+	}
+	restored, rcol := newFake(t, fast(mustScript(t, src)), fake.Options{Session: sess})
+	if err := restored.Connect(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(600 * time.Millisecond)
+	if got := append(incoming(col), incoming(rcol)...); len(got) != 0 {
+		t.Fatalf("a pending pong outlived its connection: %+v", got)
+	}
+}
+
+func TestDefaultScriptAnswersPings(t *testing.T) {
+	s := fast(fake.DefaultScript())
+	s.Paired = true
+	c, col := newFake(t, s, fake.Options{})
+	if err := c.Connect(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	col.waitData(t, defaultEvents)
+	group, _ := engine.NewChatID("1003")
+	if _, err := c.Send(context.Background(), engine.SendRequest{ID: "send-1", Chat: group, Text: "ping the group"}); err != nil {
+		t.Fatal(err)
+	}
+	alice, _ := engine.ParticipantFromPhone("+15550100021")
+	pong := col.waitFor(t, func(ev engine.Event) bool {
+		m, ok := ev.(engine.Message)
+		return ok && m.Text == "pong: ping the group"
+	}).(engine.Message)
+	if pong.Chat != group || pong.FromMe || pong.Sender != alice || pong.Protocol != engine.ProtocolRCS {
+		t.Fatalf("pong in the group = %+v", pong)
 	}
 }

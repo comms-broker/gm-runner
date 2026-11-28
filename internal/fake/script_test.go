@@ -27,6 +27,7 @@ func TestParseScriptAccepts(t *testing.T) {
 		script(`{"disconnect": {}}`, `{"stop": "replaced"}`, `{"stop": "logged_out"}`, `{"stop": "connect_failure"}`, `{"stop": "outdated"}`, `{"phone": "unreachable"}`, `{"phone": "reachable"}`, `{"wait_ms": 5}`),
 		script(`{"conversation": {"id": "2", "group": true, "name": "G", "rcs": true, "participants": [{"address": "+15550100021"}, {"address": "SHORTCODE", "name": "S"}]}}`),
 		`{"newer_version": true, "steps": []}`,
+		`{"pong": true, "steps": []}`,
 		script(conv1, `{"message": {"chat": "1", "id": "a", "from": "+15550100021", "text": "hi", "ts": "2026-11-02T09:00:01Z"}}`, `{"edit": {"chat": "1", "id": "a", "text": "hey", "ts": "2026-11-02T09:00:02Z"}}`, `{"revoke": {"chat": "1", "id": "a", "ts": "2026-11-02T09:00:03Z"}}`, `{"redeliver": {"chat": "1", "id": "a"}}`),
 		script(conv1, `{"message": {"chat": "1", "id": "a", "from_me": true, "attachment": {"mime_type": "image/png", "data_base64": "AQID", "fetch": "corrupt"}}}`, `{"message": {"chat": "1", "id": "b", "from_me": true, "attachment": {"mime_type": "image/png", "data_base64": "AQID", "fetch": "gone"}}}`, `{"message": {"chat": "1", "id": "c", "from_me": true, "attachment": {"mime_type": "image/png", "data_base64": "AQID", "fetch": "unavailable"}}}`),
 	}
@@ -196,6 +197,9 @@ func TestDefaultScript(t *testing.T) {
 	}
 	if !fallback {
 		t.Fatal("the default script lacks a contact under two direct conversation ids")
+	}
+	if !s.Pong {
+		t.Fatal("the default script must answer a ping")
 	}
 	direct := map[string]bool{}
 	for _, step := range s.Steps {

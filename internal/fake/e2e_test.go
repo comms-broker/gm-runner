@@ -377,3 +377,28 @@ func TestEndToEndEchoOfASendCarriesTheWireID(t *testing.T) {
 		t.Fatalf("echo = %+v", events[1])
 	}
 }
+
+func TestEndToEndDefaultScriptAnswersAPingWithAPong(t *testing.T) {
+	r := newRig(t, fake.DefaultScript())
+	if _, err := r.e.PairQR(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	r.wait(engine.StateConnected, "", true)
+	r.waitData(defaultEvents)
+	chat, _ := engine.NewChatID("1001")
+	alice, _ := engine.ParticipantFromPhone("+15550100021")
+	id := engine.WireID("snd_0123456789abcdef")
+	if _, err := r.e.Send(context.Background(), engine.SendRequest{ID: id, Chat: chat, Text: "ping from the gateway"}); err != nil {
+		t.Fatal(err)
+	}
+	pong := r.sink.waitFor(t, func(ev engine.Event) bool {
+		m, ok := ev.(engine.Message)
+		return ok && !m.FromMe && m.Chat == chat && m.Text == "pong: ping from the gateway"
+	}).(engine.Message)
+	if pong.Sender != alice || pong.Protocol != engine.ProtocolRCS {
+		t.Fatalf("pong = %+v", pong)
+	}
+	if got := r.sink.data(); len(got) != defaultEvents+2 {
+		t.Fatalf("%d data events after the default script, the echo and the pong, want %d", len(got), defaultEvents+2)
+	}
+}
