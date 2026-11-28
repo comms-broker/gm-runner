@@ -3,6 +3,7 @@ package engine_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -611,6 +612,35 @@ func TestBackoff(t *testing.T) {
 			}
 			h.connected()
 		})
+	}
+}
+
+func TestConnectAttemptsAreCounted(t *testing.T) {
+	h := newHarness(t, newMock(true, owner))
+	attempts := func() string {
+		for _, line := range strings.Split(metricsText(t, h), "\n") {
+			if strings.HasPrefix(line, "commsbroker_runner_connect_attempts_total ") {
+				return line
+			}
+		}
+		return "no commsbroker_runner_connect_attempts_total"
+	}
+	if got := attempts(); got != "commsbroker_runner_connect_attempts_total 0" {
+		t.Fatalf("before the start: %s", got)
+	}
+	h.start(0)
+	for i, d := range []time.Duration{2 * time.Second, 4 * time.Second} {
+		h.c.nextConnect(t).reply <- errTransient
+		h.clock.WaitTimer(t, d)
+		h.flush()
+		if got, want := attempts(), fmt.Sprintf("commsbroker_runner_connect_attempts_total %d", i+1); got != want {
+			t.Fatalf("after %d failed attempts: %s, want %s", i+1, got, want)
+		}
+		h.clock.Advance(d)
+	}
+	h.connected()
+	if got := attempts(); got != "commsbroker_runner_connect_attempts_total 3" {
+		t.Fatalf("after two failures and a connection: %s", got)
 	}
 }
 

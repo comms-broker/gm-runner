@@ -111,6 +111,7 @@ libgm sends some traffic by itself that cannot be turned off: acknowledgements o
 | `ingest_dropped_total{reason}` | payloads the client dropped on purpose |
 | `send_total{outcome}` | `Send` calls by outcome |
 | `starts_total` | starts of the protocol session |
+| `connect_attempts_total` | connection attempts to Google Messages, the first one and every retry; the state stays `connecting` between failed attempts |
 | `pairings_total{result}` | pairings that ended, by result |
 | `logout_failures_total` | failed attempts to unpair at Google |
 | `events_total{type,result}` | bus events published or dropped |

@@ -303,6 +303,7 @@ func (e *Engine) dial() {
 	epoch := s.epoch
 	ctx, cancel := context.WithCancel(s.base)
 	s.connEpoch, s.phase, s.dialCancel = epoch, connDialing, cancel
+	e.attempts.Inc()
 	e.setState(StateConnecting, ReasonNone)
 	safego.Go("engine.dial", func() {
 		err := safego.Call("engine.connect", func() error { return e.client.Connect(ctx, epoch) })

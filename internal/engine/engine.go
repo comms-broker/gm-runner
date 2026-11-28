@@ -85,6 +85,7 @@ type Engine struct {
 	stateGauge   *metrics.GaugeVec
 	refusedTotal *metrics.CounterVec
 	droppedTotal *metrics.CounterVec
+	attempts     *metrics.Counter
 	stateLabel   [2]string
 	flight       inflight
 
@@ -137,6 +138,7 @@ func New(o Options) (*Engine, error) {
 		stateGauge:   o.Metrics.GaugeVec("commsbroker_runner_engine_state", "1 for the engine's current state and disconnect reason, 0 for states it has left.", "state", "reason"),
 		refusedTotal: o.Metrics.CounterVec("commsbroker_runner_ingest_refused_total", "Events refused and left unacknowledged for redelivery, by reason.", "reason"),
 		droppedTotal: o.Metrics.CounterVec("commsbroker_runner_ingest_dropped_total", "Payloads the client dropped on purpose and acknowledged, by reason.", "reason"),
+		attempts:     o.Metrics.Counter("commsbroker_runner_connect_attempts_total", "Connection attempts to Google Messages, the first one and every retry."),
 		inbox:        newQueue(), notes: newQueue(), actorDone: make(chan struct{}), notesDone: make(chan struct{}),
 	}
 	e.flight.init()
