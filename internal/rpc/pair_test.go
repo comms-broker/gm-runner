@@ -234,7 +234,11 @@ func TestPairAlreadyPaired(t *testing.T) {
 	obs := &recordingObserver{}
 	h := newHarness(t, func(o *rpc.Options) { o.Observer = obs })
 	h.eng.setStatus(rpc.StatusView{State: engine.StateConnected, Paired: true})
-	for _, req := range []*runnerv1.PairRequest{qrRequest(), googleRequest()} {
+	otherNumber := qrRequest()
+	otherNumber.ExpectedNumber = "15550100002"
+	noCookies := googleRequest()
+	noCookies.GoogleCookies = nil
+	for _, req := range []*runnerv1.PairRequest{qrRequest(), googleRequest(), otherNumber, noCookies} {
 		stream, err := h.client.Pair(testCtx(t), req)
 		if err != nil {
 			t.Fatal(err)
@@ -251,7 +255,7 @@ func TestPairAlreadyPaired(t *testing.T) {
 	if err != nil || len(got) != 1 || got[0].GetRejected().GetReason() != runnerv1.PairRejection_PAIR_REJECTION_ALREADY_PAIRED {
 		t.Fatalf("engine-reported: %v, %v", got, err)
 	}
-	if _, refused := obs.snapshot(); len(refused) != 3 {
+	if _, refused := obs.snapshot(); len(refused) != 5 {
 		t.Fatalf("refused = %v", refused)
 	}
 }
@@ -267,7 +271,7 @@ func TestPairStartErrors(t *testing.T) {
 		{nil, codes.OK, runnerv1.PairRejection_PAIR_REJECTION_ENGINE_ERROR},
 		{context.DeadlineExceeded, codes.OK, runnerv1.PairRejection_PAIR_REJECTION_ENGINE_ERROR},
 		{engine.ErrInvalidCookies, codes.InvalidArgument, 0},
-		{engine.ErrPairingInProgress, codes.Aborted, 0},
+		{engine.ErrPairingInProgress, codes.OK, runnerv1.PairRejection_PAIR_REJECTION_IN_PROGRESS},
 		{engine.ErrPairRateLimited, codes.ResourceExhausted, 0},
 		{engine.ErrPairingNotAllowed, codes.FailedPrecondition, 0},
 		{engine.ErrStopped, codes.Unavailable, 0},
@@ -318,9 +322,17 @@ func TestPairOneAtATime(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := recvAll(t, second); status.Code(err) != codes.Aborted {
-			t.Fatalf("second pairing = %v", err)
+		got, err := recvAll(t, second)
+		if err != nil || len(got) != 1 || got[0].GetRejected().GetReason() != runnerv1.PairRejection_PAIR_REJECTION_IN_PROGRESS {
+			t.Fatalf("second pairing = %v, %v", got, err)
 		}
+	}
+	if h.eng.cancelCount() != 0 {
+		t.Fatal("a refused pairing cancelled the running one")
+	}
+	h.pairing.PairingQR(qrSecond, time.Time{})
+	if r, err := first.Recv(); err != nil || r.GetQr().GetPayload() != qrSecond {
+		t.Fatalf("the first pairing lost its refreshed payload: %v, %v", r, err)
 	}
 	cancel()
 	eventually(t, "the cancelled pairing to release the slot", func() bool { return h.eng.cancelCount() == 1 })
@@ -334,7 +346,7 @@ func TestPairOneAtATime(t *testing.T) {
 	var r *runnerv1.PairResponse
 	eventually(t, "a new pairing", func() bool {
 		r, err = third.Recv()
-		if status.Code(err) == codes.Aborted {
+		if r.GetRejected().GetReason() == runnerv1.PairRejection_PAIR_REJECTION_IN_PROGRESS {
 			third, _ = h.client.Pair(testCtx(t), qrRequest())
 			return false
 		}
@@ -387,8 +399,8 @@ func TestPairCancelledStreamCancelsThePairing(t *testing.T) {
 			if err != nil {
 				return false
 			}
-			_, err = s.Recv()
-			return status.Code(err) != codes.Aborted
+			r, err := s.Recv()
+			return err == nil && r.GetRejected().GetReason() != runnerv1.PairRejection_PAIR_REJECTION_IN_PROGRESS
 		})
 		assertNoSecrets(t, h)
 	})

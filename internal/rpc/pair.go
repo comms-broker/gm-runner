@@ -150,6 +150,9 @@ func (s *service) Pair(req *runnerv1.PairRequest, stream grpc.ServerStreamingSer
 	if method != runnerv1.PairMethod_PAIR_METHOD_QR && method != runnerv1.PairMethod_PAIR_METHOD_GOOGLE_ACCOUNT {
 		return s.refuse(stream, method, runnerv1.PairRejection_PAIR_REJECTION_UNSUPPORTED_METHOD)
 	}
+	if s.opts.Engine.Status().Paired {
+		return s.refuse(stream, method, runnerv1.PairRejection_PAIR_REJECTION_ALREADY_PAIRED)
+	}
 	if req.GetExpectedNumber() != s.number {
 		return status.Error(codes.FailedPrecondition, "expected_number does not match the account")
 	}
@@ -159,12 +162,9 @@ func (s *service) Pair(req *runnerv1.PairRequest, stream grpc.ServerStreamingSer
 	}
 	w, ok := s.opts.Pairing.attach(emoji)
 	if !ok {
-		return status.Error(codes.Aborted, "another pairing is in progress")
+		return s.refuse(stream, method, runnerv1.PairRejection_PAIR_REJECTION_IN_PROGRESS)
 	}
 	defer s.opts.Pairing.detach(w)
-	if s.opts.Engine.Status().Paired {
-		return s.refuse(stream, method, runnerv1.PairRejection_PAIR_REJECTION_ALREADY_PAIRED)
-	}
 	return s.pair(stream, method, w, req.GetGoogleCookies())
 }
 
@@ -273,7 +273,7 @@ func (s *service) startFailed(stream grpc.ServerStreamingServer[runnerv1.PairRes
 	case errors.Is(err, engine.ErrInvalidCookies):
 		return status.Error(codes.InvalidArgument, "google_cookies are invalid")
 	case errors.Is(err, engine.ErrPairingInProgress):
-		return status.Error(codes.Aborted, "another pairing is in progress")
+		return s.refuse(stream, method, runnerv1.PairRejection_PAIR_REJECTION_IN_PROGRESS)
 	case errors.Is(err, engine.ErrPairRateLimited):
 		return status.Error(codes.ResourceExhausted, "too many pairing attempts in the last hour")
 	case errors.Is(err, engine.ErrPairingNotAllowed):
