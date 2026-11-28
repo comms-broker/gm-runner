@@ -438,3 +438,48 @@ func TestFetchMediaUnknownSizeStreamsToTheEnd(t *testing.T) {
 		t.Fatalf("result = %+v", r)
 	}
 }
+
+func TestFetchMediaOneAtATime(t *testing.T) {
+	h := newHarness(t, nil)
+	first := newBody(nil)
+	first.r = blocking{done: first.done}
+	var calls atomic.Int32
+	h.eng.fetch = func(context.Context, engine.Media, engine.MediaLimits) (io.ReadCloser, error) {
+		if calls.Add(1) == 1 {
+			return first, nil
+		}
+		return newBody(bytes.NewReader([]byte("0123456789"))), nil
+	}
+	ctx, cancel := context.WithCancel(testCtx(t))
+	stream, err := h.client.FetchMedia(ctx, mediaRequest(t, 10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if part, err := stream.Recv(); err != nil || part.GetHeader() == nil {
+		t.Fatalf("header = %v, %v", part, err)
+	}
+	second, err := h.client.FetchMedia(testCtx(t), mediaRequest(t, 10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := fetchAll(second); status.Code(r.err) != codes.ResourceExhausted || r.header != nil {
+		t.Fatalf("second = %+v", r)
+	}
+	if calls.Load() != 1 {
+		t.Fatal("the engine was asked for a second fetch")
+	}
+	cancel()
+	eventually(t, "the first body to be closed", first.closed.Load)
+	var r mediaResult
+	eventually(t, "a new fetch", func() bool {
+		s, err := h.client.FetchMedia(testCtx(t), mediaRequest(t, 10))
+		if err != nil {
+			return false
+		}
+		r = fetchAll(s)
+		return status.Code(r.err) != codes.ResourceExhausted
+	})
+	if r.err != nil || r.trailer == nil {
+		t.Fatalf("third = %+v", r)
+	}
+}

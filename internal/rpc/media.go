@@ -21,6 +21,7 @@ const MediaChunkBytes = 64 << 10
 var (
 	errMediaTooLarge = status.Error(codes.ResourceExhausted, "the attachment exceeds the size limit")
 	errMediaMismatch = status.Error(codes.DataLoss, "the attachment does not match its descriptor")
+	errMediaBusy     = status.Error(codes.ResourceExhausted, "another attachment fetch is running")
 )
 
 func kindMatches(want runnerv1.MediaKind, got engine.MediaKind) bool {
@@ -55,6 +56,10 @@ func (s *service) FetchMedia(req *runnerv1.FetchMediaRequest, stream grpc.Server
 	if m.Size() > limit {
 		return errMediaTooLarge
 	}
+	if !s.fetching.enter() {
+		return errMediaBusy
+	}
+	defer s.fetching.leave()
 	ctx := stream.Context()
 	body, err := s.opts.Engine.FetchMedia(ctx, m, engine.MediaLimits{MaxBytes: limit})
 	if err != nil {

@@ -144,10 +144,11 @@ func newService(o Options) (*service, error) {
 
 type service struct {
 	runnerv1.UnimplementedRunnerServiceServer
-	opts    Options
-	number  string
-	self    string
-	sending sendGate
+	opts     Options
+	number   string
+	self     string
+	sending  gate
+	fetching gate
 }
 
 func (s *service) status() *runnerv1.EngineStatus {

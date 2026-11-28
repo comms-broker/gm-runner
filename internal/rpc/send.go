@@ -69,10 +69,10 @@ func ValidSendID(s string) bool {
 	return true
 }
 
-type sendGate struct{ busy atomic.Bool }
+type gate struct{ busy atomic.Bool }
 
-func (g *sendGate) enter() bool { return g.busy.CompareAndSwap(false, true) }
-func (g *sendGate) leave()      { g.busy.Store(false) }
+func (g *gate) enter() bool { return g.busy.CompareAndSwap(false, true) }
+func (g *gate) leave()      { g.busy.Store(false) }
 
 func (s *service) Send(ctx context.Context, req *runnerv1.SendRequest) (*runnerv1.SendResponse, error) {
 	er, err := s.sendRequest(req)
