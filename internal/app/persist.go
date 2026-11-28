@@ -36,12 +36,12 @@ type sessionSaver struct {
 }
 
 func (s *sessionSaver) SessionChanged() {
-	if err := s.save(context.Background()); err != nil {
+	if err := s.save(context.Background(), true); err != nil {
 		s.log.Error("saving the session failed", slog.String("event", "session_save_failed"), slog.String("error", err.Error()))
 	}
 }
 
-func (s *sessionSaver) save(parent context.Context) error {
+func (s *sessionSaver) save(parent context.Context, wipeWhenGone bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.fence.check(); err != nil {
@@ -54,6 +54,9 @@ func (s *sessionSaver) save(parent context.Context) error {
 		return fmt.Errorf("app: read the session: %w", err)
 	}
 	if blob == nil {
+		if !wipeWhenGone {
+			return nil
+		}
 		if err := s.kv.DeleteAll(ctx); err != nil {
 			return fmt.Errorf("app: delete the device store: %w", err)
 		}

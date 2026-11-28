@@ -290,6 +290,27 @@ func TestRestartBudgetOnTheSeventhStart(t *testing.T) {
 	}
 }
 
+func TestUnpairedRunnerKeepsItsStartsAcrossDrains(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.vars["CB_RESTART_BUDGET"] = "1"
+	e.script(map[string]any{"steps": []any{}})
+	for start := 1; start <= 7; start++ {
+		in := e.start()
+		st := in.state()
+		budget := st.GetState() == runnerv1.EngineState_ENGINE_STATE_DISCONNECTED && st.GetReason() == runnerv1.DisconnectReason_DISCONNECT_REASON_RESTART_BUDGET
+		if budget != (start == 7) {
+			t.Fatalf("start %d: state %v", start, st)
+		}
+		if err := in.stop(); err != nil {
+			t.Fatal(err)
+		}
+		if e.deviceRows() != 1 || in.logLines("device_store_wiped") != 0 {
+			t.Fatalf("start %d: %d device rows after the drain\n%s", start, e.deviceRows(), in.logs())
+		}
+	}
+}
+
 func TestLogoutEmptiesTheDeviceStore(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)

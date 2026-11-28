@@ -648,7 +648,7 @@ func (r *runner) drain(eng *engine.Engine, saver *sessionSaver, l *lease, stopKe
 	}
 	r.grpc.Shutdown(ctx)
 	if clean {
-		if err := saver.save(ctx); err != nil {
+		if err := saver.save(ctx, false); err != nil {
 			clean = false
 			r.log.Error("session not saved at drain", slog.String("event", "session_save_failed"), slog.String("error", err.Error()))
 		}
