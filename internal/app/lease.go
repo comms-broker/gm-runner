@@ -115,11 +115,12 @@ func (l *lease) renew(ctx context.Context) error {
 	case err = <-result:
 	case <-l.clock.After(remaining):
 		cancel()
-		<-result
-		return ErrLeaseStale
+		return errors.Join(ErrLeaseStale, <-result)
 	case <-ctx.Done():
 		cancel()
-		<-result
+		if err := <-result; err != nil {
+			l.log.Debug("lease renewal cut by shutdown", slog.String("event", "lease_renew_cancelled"))
+		}
 		return nil
 	}
 	switch {
