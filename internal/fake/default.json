@@ -1,0 +1,19 @@
+{
+  "steps": [
+    {"conversation": {"id": "1001", "name": "Alice Example", "rcs": true, "participants": [{"address": "+15550100021", "name": "Alice Example"}]}},
+    {"conversation": {"id": "1002", "name": "Bob Example", "participants": [{"address": "+15550100022", "name": "Bob Example"}]}},
+    {"conversation": {"id": "1003", "name": "Weekend plans", "group": true, "rcs": true, "participants": [{"address": "+15550100021", "name": "Alice Example"}, {"address": "+15550100023", "name": "Carol Example"}]}},
+    {"message": {"chat": "1001", "id": "m-1001-1", "from": "+15550100021", "text": "Are we still on for Saturday?"}},
+    {"message": {"chat": "1001", "id": "m-1001-2", "from_me": true, "reply_to": "m-1001-1", "text": "Yes, see you at ten."}},
+    {"message": {"chat": "1002", "id": "m-1002-1", "from": "+15550100022", "text": "Your parcel is ready for pickup."}},
+    {"message": {"chat": "1003", "id": "m-1003-1", "from": "+15550100023", "text": "I will bring snacks."}},
+    {"message": {"chat": "1003", "id": "m-1003-2", "from": "+15550100021", "text": "Here is the map.", "attachment": {"mime_type": "image/png", "name": "map.png", "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPQqr8CAAJUAX5aQspHAAAAAElFTkSuQmCC"}}},
+    {"edit": {"chat": "1001", "id": "m-1001-2", "text": "Yes, see you at half past ten."}},
+    {"message": {"chat": "1002", "id": "m-1002-2", "from": "+15550100022", "text": "Please ignore my last message."}},
+    {"revoke": {"chat": "1002", "id": "m-1002-1"}},
+    {"conversation": {"id": "1004", "name": "Alice Example", "participants": [{"address": "+15550100021", "name": "Alice Example"}]}},
+    {"message": {"chat": "1004", "id": "m-1004-1", "from": "+15550100021", "text": "Sent as SMS because RCS is unavailable."}},
+    {"conversation": {"id": "1005", "name": "EXAMPLEBANK", "participants": [{"address": "EXAMPLEBANK"}]}},
+    {"message": {"chat": "1005", "id": "m-1005-1", "from": "EXAMPLEBANK", "text": "Your one-time code is ready in the app."}}
+  ]
+}
