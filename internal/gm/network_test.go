@@ -1,0 +1,149 @@
+package gm
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"sync"
+	"testing"
+
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/crypto"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/comms-broker/gm-runner/internal/engine"
+)
+
+func connected(t *testing.T, google *fakeGoogle) *Client {
+	t.Helper()
+	c, auth := storedClient(t, google)
+	google.mu.Lock()
+	google.auth = auth
+	google.mu.Unlock()
+	t.Cleanup(c.Disconnect)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	done := make(chan error, 1)
+	go func() { done <- c.Connect(ctx, 1) }()
+	stream := <-google.streams
+	if _, err := stream.Write([]byte("[[")); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	return c
+}
+
+func TestSendThroughLibgm(t *testing.T) {
+	google := newFakeGoogle()
+	var mu sync.Mutex
+	var sent []*gmproto.SendMessageRequest
+	status := gmproto.SendMessageResponse_SUCCESS
+	google.answers = map[gmproto.ActionType]func([]byte) proto.Message{
+		gmproto.ActionType_SEND_MESSAGE: func(b []byte) proto.Message {
+			var req gmproto.SendMessageRequest
+			_ = proto.Unmarshal(b, &req)
+			mu.Lock()
+			defer mu.Unlock()
+			sent = append(sent, &req)
+			return &gmproto.SendMessageResponse{Status: status}
+		},
+		gmproto.ActionType_GET_CONVERSATION: func(b []byte) proto.Message {
+			var req gmproto.GetConversationRequest
+			_ = proto.Unmarshal(b, &req)
+			if req.GetConversationID() != "20" {
+				return &gmproto.GetConversationResponse{}
+			}
+			return &gmproto.GetConversationResponse{Conversation: &gmproto.Conversation{ConversationID: "20", Type: gmproto.ConversationType_SMS, DefaultOutgoingID: "1"}}
+		},
+	}
+	c := connected(t, google)
+	c.OnEvent(func(engine.Event) bool { return true })
+	c.mu.Lock()
+	cn := c.conn
+	c.mu.Unlock()
+	c.dispatch(cn, directRCS())
+	req := engine.SendRequest{ID: engine.NewSendID(), Chat: cid(t, "11"), Text: "hello there", ReplyTo: "m0"}
+	out, err := c.Send(context.Background(), req)
+	if err != nil || out.ID != req.ID || out.Chat != req.Chat || out.Timestamp.IsZero() {
+		t.Fatalf("Send = %+v, %v", out, err)
+	}
+	mu.Lock()
+	got := sent[0]
+	mu.Unlock()
+	if got.GetConversationID() != "11" || got.GetTmpID() != req.ID || got.GetMessagePayload().GetMessageInfo()[0].GetMessageContent().GetContent() != "hello there" || got.GetReply().GetMessageID() != "m0" {
+		t.Fatalf("on the wire: %v", got)
+	}
+	mu.Lock()
+	status = gmproto.SendMessageResponse_FAILURE_4
+	mu.Unlock()
+	if _, err := c.Send(context.Background(), engine.SendRequest{ID: engine.NewSendID(), Chat: cid(t, "20"), Text: "x"}); engine.RejectionCode(err) != "failure_4" {
+		t.Fatalf("Send to a fetched conversation = %v", err)
+	}
+	if _, err := c.Send(context.Background(), engine.SendRequest{ID: engine.NewSendID(), Chat: cid(t, "404"), Text: "x"}); !errors.Is(err, engine.ErrRecipientUnavailable) {
+		t.Fatalf("Send to a missing conversation = %v", err)
+	}
+}
+
+func TestFetchMediaThroughLibgm(t *testing.T) {
+	google := newFakeGoogle()
+	payload := bytes.Repeat([]byte("attachment-bytes "), 5000)
+	helper, err := crypto.NewAESGCMHelper(mediaKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	google.media, err = helper.EncryptData(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, _ := engine.NewMedia("media-1", mediaKey, "image/png", int64(len(payload)), engine.MediaImage)
+	offline, _ := storedClient(t, google)
+	rc, err := offline.FetchMedia(context.Background(), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil || !bytes.Equal(data, payload) {
+		t.Fatalf("offline download = %d bytes, %v", len(data), err)
+	}
+	c := connected(t, google)
+	rc, err = c.FetchMedia(context.Background(), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	if data, err := io.ReadAll(rc); err != nil || !bytes.Equal(data, payload) {
+		t.Fatalf("download = %d bytes, %v", len(data), err)
+	}
+}
+
+func TestLogoutThroughLibgm(t *testing.T) {
+	for _, tt := range []struct {
+		code   int
+		wiped  bool
+		failed bool
+	}{
+		{code: http.StatusOK, wiped: true},
+		{code: http.StatusUnauthorized, wiped: true},
+		{code: http.StatusBadRequest, failed: true},
+	} {
+		google := newFakeGoogle()
+		google.revokeHTTP = tt.code
+		c, _ := storedClient(t, google)
+		changed := 0
+		c.OnEvent(func(ev engine.Event) bool {
+			if ev == (engine.SessionChanged{}) {
+				changed++
+			}
+			return true
+		})
+		err := c.Logout(context.Background())
+		if (err != nil) != tt.failed || c.Paired() == tt.wiped || (changed == 1) != tt.wiped {
+			t.Fatalf("HTTP %d: Logout = %v, paired %v, %d session changes", tt.code, err, c.Paired(), changed)
+		}
+	}
+}

@@ -1,0 +1,533 @@
+package gm
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"maps"
+	"net/http"
+	"slices"
+	"sync"
+	"time"
+
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+	"go.mau.fi/util/exhttp"
+
+	"github.com/comms-broker/gm-runner/internal/engine"
+	"github.com/comms-broker/gm-runner/internal/safego"
+)
+
+const (
+	QRRefreshInterval = 30 * time.Second
+	PairSettleDelay   = 2 * time.Second
+	ConnectTimeout    = 90 * time.Second
+	maxFingerprints   = 8192
+	maxConversations  = 2048
+)
+
+var (
+	ErrNotPaired  = errors.New("gm: no session is paired")
+	errSuperseded = errors.New("gm: a newer connection superseded this one")
+)
+
+type Options struct {
+	Session   []byte
+	Logger    *slog.Logger
+	Transport http.RoundTripper
+}
+
+type Client struct {
+	log      *slog.Logger
+	settings exhttp.ClientSettings
+	base     http.RoundTripper
+
+	mu       sync.Mutex
+	auth     *libgm.AuthData
+	numbers  []string
+	handler  func(engine.Event) bool
+	conn     *connection
+	pair     *pairing
+	pairedAt time.Time
+	seen     *boundedMap[string]
+	convs    *boundedMap[*gmproto.Conversation]
+}
+
+type connection struct {
+	epoch  uint64
+	cli    *libgm.Client
+	gate   *ackGate
+	google bool
+	ready  chan error
+	once   sync.Once
+}
+
+type pairing struct {
+	epoch uint64
+	cli   *libgm.Client
+}
+
+var _ engine.Client = (*Client)(nil)
+
+func New(o Options) (*Client, error) {
+	log := o.Logger
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	c := &Client{log: log, settings: exhttp.SensibleClientSettings, seen: newBoundedMap[string](maxFingerprints), convs: newBoundedMap[*gmproto.Conversation](maxConversations)}
+	c.base = o.Transport
+	if c.base == nil {
+		c.base = c.settings.Configure(&http.Transport{})
+	}
+	if o.Session != nil {
+		auth, numbers, err := decodeSession(o.Session)
+		if err != nil {
+			return nil, err
+		}
+		c.auth, c.numbers = auth, numbers
+	}
+	return c, nil
+}
+
+func (c *Client) newLibgm(auth *libgm.AuthData) (*libgm.Client, *ackGate) {
+	gate := newAckGate(c.base)
+	settings := c.settings
+	settings.TransportOverride = func(exhttp.ClientSettings) http.RoundTripper { return gate }
+	return libgm.NewClient(auth, nil, newLibgmLogger(c.log), settings), gate
+}
+
+func (c *Client) Paired() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.auth != nil
+}
+
+func (c *Client) Numbers() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.numbers)
+}
+
+func (c *Client) Session() ([]byte, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return encodeSession(c.auth, c.numbers)
+}
+
+func (c *Client) OnEvent(handler func(engine.Event) bool) func() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.handler = handler
+	return func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.handler = nil
+	}
+}
+
+func (c *Client) emit(ev engine.Event) bool {
+	c.mu.Lock()
+	h := c.handler
+	c.mu.Unlock()
+	if h == nil {
+		return false
+	}
+	return h(ev)
+}
+
+func (c *Client) current(cn *connection) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.conn == cn
+}
+
+func (c *Client) Connect(ctx context.Context, epoch uint64) error {
+	c.Disconnect()
+	c.mu.Lock()
+	auth, settle := c.auth, time.Until(c.pairedAt.Add(PairSettleDelay))
+	c.mu.Unlock()
+	if auth == nil {
+		return ErrNotPaired
+	}
+	if settle > 0 && !wait(ctx, settle) {
+		return ctx.Err()
+	}
+	cn := &connection{epoch: epoch, google: auth.IsGoogleAccount(), ready: make(chan error, 1)}
+	cn.cli, cn.gate = c.newLibgm(auth)
+	cn.cli.SetEventHandler(func(evt any) { c.onLibgm(cn, evt) })
+	c.mu.Lock()
+	if c.conn != nil || c.auth != auth {
+		c.mu.Unlock()
+		return errSuperseded
+	}
+	c.conn = cn
+	c.mu.Unlock()
+	if err := cn.cli.FetchConfig(ctx); err != nil {
+		c.log.Warn("fetching the web client configuration failed", slog.String("event", "config_failed"), slog.Any("error", err))
+	}
+	if err := cn.cli.Connect(ctx); err != nil {
+		c.drop(cn)
+		return connectError(err)
+	}
+	timer := time.NewTimer(ConnectTimeout)
+	defer timer.Stop()
+	var err error
+	select {
+	case err = <-cn.ready:
+	case <-ctx.Done():
+		err = ctx.Err()
+	case <-timer.C:
+		err = errListenFailed
+	}
+	if err == nil && !c.current(cn) {
+		err = errSuperseded
+	}
+	if err != nil {
+		c.drop(cn)
+	}
+	return err
+}
+
+func wait(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+func (c *Client) drop(cn *connection) {
+	c.mu.Lock()
+	if c.conn == cn {
+		c.conn = nil
+	}
+	c.mu.Unlock()
+	cn.gate.taint()
+	cn.cli.Disconnect()
+}
+
+func (c *Client) Disconnect() {
+	c.mu.Lock()
+	cn := c.conn
+	c.conn = nil
+	c.mu.Unlock()
+	if cn != nil {
+		cn.gate.taint()
+		cn.cli.Disconnect()
+	}
+}
+
+func (cn *connection) settle(err error) bool {
+	settled := false
+	cn.once.Do(func() {
+		cn.ready <- err
+		settled = true
+	})
+	return settled
+}
+
+func (c *Client) onLibgm(cn *connection, evt any) {
+	_ = safego.Call("gm.event", func() error {
+		c.dispatch(cn, evt)
+		return nil
+	})
+}
+
+func (c *Client) dispatch(cn *connection, evt any) {
+	if !c.current(cn) {
+		cn.gate.taint()
+		return
+	}
+	switch e := evt.(type) {
+	case *gmproto.Conversation:
+		c.onConversation(cn, e)
+		return
+	case *libgm.WrappedMessage:
+		c.onMessage(cn, e)
+		return
+	case *gmproto.Settings:
+		c.learn(cn, selfNumbersFromSettings(e))
+		return
+	}
+	effect, ev := translateStatus(evt, cn.epoch, cn.google)
+	switch effect {
+	case effectOpened:
+		cn.settle(nil)
+	case effectEmit:
+		c.emit(ev)
+	case effectFail:
+		cn.gate.taint()
+		if !cn.settle(openError(ev, eventCause(evt))) {
+			c.emit(ev)
+		}
+	}
+}
+
+func (c *Client) deliver(cn *connection, ev engine.Event) bool {
+	if !c.current(cn) || cn.gate.isTainted() {
+		cn.gate.taint()
+		return false
+	}
+	if !c.emit(ev) {
+		cn.gate.taint()
+		return false
+	}
+	return true
+}
+
+func (c *Client) onConversation(cn *connection, conv *gmproto.Conversation) {
+	c.convs.put(conv.GetConversationID(), conv)
+	c.learn(cn, selfNumbersFromConversation(conv))
+	if ev, ok := convertConversation(conv); ok {
+		c.deliver(cn, ev)
+	}
+}
+
+func (c *Client) onMessage(cn *connection, m *libgm.WrappedMessage) {
+	conv, _ := c.convs.get(m.GetConversationID())
+	chat, err := engine.NewChatID(m.GetConversationID())
+	if err != nil {
+		return
+	}
+	key := messageKey(chat, m.GetMessageID())
+	prev, _ := c.seen.get(key)
+	ev, fp, ok := convertMessage(m.Message, conv, m.IsOld, prev)
+	if !ok {
+		return
+	}
+	if c.deliver(cn, ev) && fp != "" {
+		c.seen.put(key, fp)
+	}
+}
+
+func (c *Client) learn(cn *connection, found []string) {
+	if len(found) == 0 {
+		return
+	}
+	c.mu.Lock()
+	merged, changed := mergeNumbers(c.numbers, found)
+	if c.auth != nil {
+		c.numbers = merged
+	}
+	numbers := slices.Clone(c.numbers)
+	c.mu.Unlock()
+	if changed {
+		c.emit(engine.SessionChanged{})
+	}
+	c.emit(engine.SelfNumbers{Epoch: cn.epoch, Numbers: numbers})
+}
+
+func (c *Client) beginPairing(epoch uint64, cli *libgm.Client) (*pairing, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.auth != nil {
+		return nil, engine.ErrAlreadyPaired
+	}
+	p := &pairing{epoch: epoch, cli: cli}
+	c.pair = p
+	return p, nil
+}
+
+func (c *Client) commit(ctx context.Context, p *pairing, auth *libgm.AuthData) {
+	c.mu.Lock()
+	ok := c.pair == p && c.auth == nil && ctx.Err() == nil
+	if ok {
+		c.auth, c.numbers, c.pair, c.pairedAt = auth, nil, nil, time.Now()
+		c.seen.reset()
+		c.convs.reset()
+	}
+	c.mu.Unlock()
+	p.cli.Disconnect()
+	if ok {
+		c.emit(engine.SessionChanged{})
+		c.emit(engine.Paired{Epoch: p.epoch})
+	}
+}
+
+func (c *Client) abandon(p *pairing) {
+	c.mu.Lock()
+	if c.pair == p {
+		c.pair = nil
+	}
+	c.mu.Unlock()
+	p.cli.Disconnect()
+}
+
+func (c *Client) PairQR(ctx context.Context, epoch uint64) (string, error) {
+	auth := libgm.NewAuthData()
+	cli, _ := c.newLibgm(auth)
+	cli.SetEventHandler(func(any) {})
+	done := make(chan struct{}, 1)
+	callback := func(*gmproto.PairedData) {
+		select {
+		case done <- struct{}{}:
+		default:
+		}
+	}
+	cli.PairCallback.Store(&callback)
+	p, err := c.beginPairing(epoch, cli)
+	if err != nil {
+		return "", err
+	}
+	if err := cli.FetchConfig(ctx); err != nil {
+		c.abandon(p)
+		return "", err
+	}
+	qr, err := cli.StartLogin(ctx)
+	if err != nil {
+		c.abandon(p)
+		return "", err
+	}
+	safego.Go("gm.pair_qr", func() {
+		ticker := time.NewTicker(QRRefreshInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				c.abandon(p)
+				return
+			case <-done:
+				c.commit(ctx, p, auth)
+				return
+			case <-ticker.C:
+				next, err := cli.RefreshPhoneRelay()
+				if err != nil {
+					c.log.Warn("refreshing the pairing QR code failed", slog.String("event", "qr_refresh_failed"), slog.Any("error", err))
+					continue
+				}
+				c.emit(engine.PairingQR{Epoch: epoch, Payload: next})
+			}
+		}
+	})
+	return qr, nil
+}
+
+func (c *Client) PairGoogle(ctx context.Context, epoch uint64, cookies map[string]string) (string, error) {
+	if len(cookies) == 0 {
+		return "", engine.ErrInvalidCookies
+	}
+	auth := libgm.NewAuthData()
+	auth.SetCookies(maps.Clone(cookies))
+	cli, _ := c.newLibgm(auth)
+	cli.SetEventHandler(func(any) {})
+	p, err := c.beginPairing(epoch, cli)
+	if err != nil {
+		return "", err
+	}
+	if err := cli.FetchConfig(ctx); err != nil {
+		c.abandon(p)
+		return "", err
+	}
+	emoji, session, err := cli.StartGaiaPairing(ctx, ctx)
+	if err != nil {
+		c.abandon(p)
+		return "", err
+	}
+	safego.Go("gm.pair_google", func() {
+		if _, err := cli.FinishGaiaPairing(ctx, session); err != nil {
+			c.abandon(p)
+			if ctx.Err() == nil {
+				c.emit(engine.PairingFailed{Epoch: epoch, Reason: pairingFailure(err)})
+			}
+			return
+		}
+		c.commit(ctx, p, auth)
+	})
+	return emoji, nil
+}
+
+func (c *Client) Logout(ctx context.Context) error {
+	c.mu.Lock()
+	auth := c.auth
+	var cli *libgm.Client
+	if c.conn != nil {
+		cli = c.conn.cli
+	}
+	c.mu.Unlock()
+	if auth == nil {
+		return nil
+	}
+	if cli == nil {
+		cli, _ = c.newLibgm(auth)
+	}
+	if err := unpair(ctx, cli, auth); err != nil && !credentialError(err) {
+		return err
+	}
+	c.Wipe()
+	return nil
+}
+
+func unpair(ctx context.Context, cli *libgm.Client, auth *libgm.AuthData) error {
+	if auth.IsGoogleAccount() {
+		return cli.Unpair(ctx)
+	}
+	_, err := cli.UnpairBugle()
+	return err
+}
+
+func (c *Client) Wipe() {
+	c.Disconnect()
+	c.mu.Lock()
+	had := c.auth != nil
+	c.auth, c.numbers = nil, nil
+	c.seen.reset()
+	c.convs.reset()
+	c.mu.Unlock()
+	if had {
+		c.emit(engine.SessionChanged{})
+	}
+}
+
+func (c *Client) liveClient() (*libgm.Client, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conn == nil {
+		return nil, false
+	}
+	return c.conn.cli, true
+}
+
+func (c *Client) Send(ctx context.Context, req engine.SendRequest) (engine.Sent, error) {
+	cli, ok := c.liveClient()
+	if !ok {
+		return engine.Sent{}, engine.ErrNotConnected
+	}
+	convID := req.Chat.ConversationID()
+	conv, cached := c.convs.get(convID)
+	if !cached {
+		fetched, err := cli.GetConversation(ctx, convID)
+		if err != nil {
+			return engine.Sent{}, lookupOutcome(err)
+		}
+		conv = fetched
+		if conv != nil {
+			c.convs.put(convID, conv)
+		}
+	}
+	if !sendable(conv) {
+		return engine.Sent{}, engine.ErrRecipientUnavailable
+	}
+	resp, err := cli.SendMessage(ctx, buildSendRequest(conv, req))
+	if err := sendOutcome(resp, err); err != nil {
+		return engine.Sent{}, err
+	}
+	return engine.Sent{ID: req.ID, Chat: req.Chat, Timestamp: time.Now().UTC()}, nil
+}
+
+func (c *Client) FetchMedia(ctx context.Context, m engine.Media) (io.ReadCloser, error) {
+	cli, ok := c.liveClient()
+	if !ok {
+		c.mu.Lock()
+		auth := c.auth
+		c.mu.Unlock()
+		if auth == nil {
+			return nil, ErrNotPaired
+		}
+		cli, _ = c.newLibgm(auth)
+	}
+	return cli.DownloadMedia(ctx, m.ID(), m.Key())
+}
