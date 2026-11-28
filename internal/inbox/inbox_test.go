@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -299,7 +300,8 @@ func TestWritesEveryDataKind(t *testing.T) {
 			t.Fatalf("%T refused", ev)
 		}
 	}
-	assertIDs(t, r.appender, "1~ff", "1~revoke", "group:gm:77")
+	rev := strconv.FormatInt(r.clock.Now().UnixNano(), 36)
+	assertIDs(t, r.appender, "1~ff~"+rev, "1~revoke", "group:gm:77")
 }
 
 func TestAttachmentsInOrder(t *testing.T) {
@@ -718,4 +720,116 @@ func TestRetryBoundByTimeout(t *testing.T) {
 		t.Fatal("accepted")
 	}
 	m.assert(t, map[string]int{inbox.ReasonStoreError: 1}, map[string]int{})
+}
+
+func edit(t testing.TB, id, fp string) engine.Edit {
+	return engine.Edit{Chat: chat(t, "42"), ID: id, Sender: party(t, "+15550100001"), Text: "text " + fp, Fingerprint: fp}
+}
+
+func TestRepeatedEditContentGetsNewID(t *testing.T) {
+	r := newRig(t, time.Second)
+	for _, fp := range []string{"fa", "fb", "fa", "fb"} {
+		if !r.w.Handle(edit(t, "1", fp)) {
+			t.Fatal("refused")
+		}
+	}
+	got := ids(r.appender.envelopes(t))
+	seen := map[string]bool{}
+	for i, id := range got {
+		if seen[id] {
+			t.Fatalf("edit %d reuses id %q: %v", i, id, got)
+		}
+		seen[id] = true
+	}
+	if len(got) != 4 || !strings.HasPrefix(got[2], "1~fa~") || !strings.HasPrefix(got[3], "1~fb~") {
+		t.Fatalf("rows %v", got)
+	}
+	if edits, _ := r.w.Memory(); edits != 0 {
+		t.Fatalf("%d edit revisions kept after success", edits)
+	}
+}
+
+func TestRefusedEditKeepsIDOnRedelivery(t *testing.T) {
+	r := newRig(t, time.Second)
+	ev := edit(t, "1", "fa")
+	ev.Attachments = []engine.Attachment{{Kind: engine.MediaImage}, {Kind: engine.MediaImage}}
+	r.appender.failAt[2] = errors.New("x")
+	if r.w.Handle(ev) {
+		t.Fatal("accepted despite a failed append")
+	}
+	r.clock.After(time.Second)
+	if !r.w.Handle(ev) {
+		t.Fatal("redelivery refused")
+	}
+	got := ids(r.appender.envelopes(t))
+	if len(got) != 2 || got[1] != got[0]+".2" {
+		t.Fatalf("redelivery changed the edit id: %v", got)
+	}
+}
+
+func TestEditRevisionsBounded(t *testing.T) {
+	r := newRig(t, time.Second)
+	for i := range inbox.MaxEdits + 20 {
+		r.appender.mu.Lock()
+		r.appender.failAt[r.appender.calls+1] = errors.New("x")
+		r.appender.mu.Unlock()
+		r.w.Handle(edit(t, fmt.Sprint(i), "fa"))
+	}
+	if edits, _ := r.w.Memory(); edits != inbox.MaxEdits {
+		t.Fatalf("%d edit revisions", edits)
+	}
+}
+
+func TestEchoIDIsUsedForLaterReferences(t *testing.T) {
+	r := newRig(t, time.Second)
+	echo := message(t, "5521", 0)
+	echo.SendID = "tmp_123456789012"
+	echo.FromMe = true
+	reply := message(t, "5522", 0)
+	reply.ReplyTo = "5521"
+	other := message(t, "5523", 0)
+	other.Chat = chat(t, "43")
+	other.ReplyTo = "5521"
+	change := edit(t, "5521", "fa")
+	change.Attachments = []engine.Attachment{{Kind: engine.MediaImage}, {Kind: engine.MediaImage}}
+	for _, ev := range []engine.Event{echo, reply, other, change, engine.Revoke{Chat: chat(t, "42"), ID: "5521", Sender: party(t, "+15550100001")}} {
+		if !r.w.Handle(ev) {
+			t.Fatalf("%T refused", ev)
+		}
+	}
+	envs := r.appender.envelopes(t)
+	if len(envs) != 6 {
+		t.Fatalf("%d rows", len(envs))
+	}
+	if id := envs[0].GetMessage().GetId(); id != "tmp_123456789012" {
+		t.Fatalf("echo stored as %q", id)
+	}
+	if id := envs[1].GetMessage().GetReply().GetId(); id != "tmp_123456789012" {
+		t.Fatalf("reply points at %q", id)
+	}
+	if id := envs[2].GetMessage().GetReply().GetId(); id != "5521" {
+		t.Fatalf("reply in another chat points at %q", id)
+	}
+	for i, want := range []string{"tmp_123456789012", "tmp_123456789012.2", "tmp_123456789012"} {
+		if id := envs[3+i].GetMessage().GetTarget().GetId(); id != want {
+			t.Fatalf("row %d targets %q, want %q", 3+i, id, want)
+		}
+	}
+	if _, aliases := r.w.Memory(); aliases != 1 {
+		t.Fatalf("%d aliases", aliases)
+	}
+}
+
+func TestAliasesBounded(t *testing.T) {
+	r := newRig(t, time.Second)
+	for i := range inbox.MaxAliases + 20 {
+		m := message(t, fmt.Sprint(i), 0)
+		m.SendID = fmt.Sprintf("tmp_%012d", i)
+		if !r.w.Handle(m) {
+			t.Fatal("refused")
+		}
+	}
+	if _, aliases := r.w.Memory(); aliases != inbox.MaxAliases {
+		t.Fatalf("%d aliases", aliases)
+	}
 }

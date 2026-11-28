@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"strconv"
 	"time"
 
 	"github.com/comms-broker/gm-runner/internal/engine"
@@ -16,6 +17,8 @@ import (
 const (
 	MaxPayload = 1 << 20
 	MaxPartial = 256
+	MaxEdits   = 256
+	MaxAliases = 1024
 
 	MinBackoff = 250 * time.Millisecond
 	MaxBackoff = 5 * time.Second
@@ -64,6 +67,14 @@ type Writer struct {
 	timeout  time.Duration
 	turn     chan struct{}
 	partial  *lru[digest, int]
+	edits    *lru[string, revision]
+	aliases  *lru[string, string]
+	lastRev  int64
+}
+
+type revision struct {
+	content string
+	value   string
 }
 
 type digest [sha256.Size]byte
@@ -92,6 +103,8 @@ func New(o Options) (*Writer, error) {
 		timeout:  o.Timeout,
 		turn:     make(chan struct{}, 1),
 		partial:  newLRU[digest, int](MaxPartial),
+		edits:    newLRU[string, revision](MaxEdits),
+		aliases:  newLRU[string, string](MaxAliases),
 	}, nil
 }
 
@@ -112,7 +125,7 @@ func (w *Writer) Handle(ev engine.Event) bool {
 }
 
 func (w *Writer) write(ctx context.Context, ev engine.Event) bool {
-	envs, err := envelope.Translate(ev)
+	envs, err := w.translate(ev)
 	if err != nil {
 		w.metrics.Dropped(ReasonInvalid)
 		return true
@@ -150,8 +163,60 @@ func (w *Writer) write(ctx context.Context, ev engine.Event) bool {
 		return false
 	}
 	w.partial.remove(sum)
+	w.settle(ev)
 	return true
 }
+
+func (w *Writer) translate(ev engine.Event) ([]*runnerv1.InboxEnvelope, error) {
+	switch e := ev.(type) {
+	case engine.Message:
+		e.ReplyTo = w.alias(e.Chat, e.ReplyTo)
+		return envelope.FromMessage(e)
+	case engine.Edit:
+		rev := w.revision(e)
+		e.ID = w.alias(e.Chat, e.ID)
+		return envelope.FromEdit(e, rev)
+	case engine.Revoke:
+		e.ID = w.alias(e.Chat, e.ID)
+		return envelope.Translate(e)
+	}
+	return envelope.Translate(ev)
+}
+
+func (w *Writer) settle(ev engine.Event) {
+	switch e := ev.(type) {
+	case engine.Message:
+		if e.SendID != "" && e.ID != "" && e.SendID != e.ID {
+			w.aliases.put(messageKey(e.Chat, e.ID), e.SendID)
+		}
+	case engine.Edit:
+		w.edits.remove(messageKey(e.Chat, e.ID))
+	}
+}
+
+func (w *Writer) alias(chat engine.ChatID, id string) string {
+	if id == "" {
+		return id
+	}
+	if sendID, ok := w.aliases.get(messageKey(chat, id)); ok {
+		return sendID
+	}
+	return id
+}
+
+func (w *Writer) revision(e engine.Edit) string {
+	key, content := messageKey(e.Chat, e.ID), envelope.EditID(e, "")
+	if r, ok := w.edits.get(key); ok && r.content == content {
+		return r.value
+	}
+	n := max(w.clock.Now().UnixNano(), w.lastRev+1)
+	w.lastRev = n
+	r := revision{content: content, value: strconv.FormatInt(n, 36)}
+	w.edits.put(key, r)
+	return r.value
+}
+
+func messageKey(chat engine.ChatID, id string) string { return chat.String() + "\x00" + id }
 
 func (w *Writer) seal(envs []*runnerv1.InboxEnvelope) ([]row, digest, bool) {
 	rows := make([]row, 0, len(envs))
