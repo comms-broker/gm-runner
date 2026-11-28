@@ -55,8 +55,8 @@ var variables = []Variable{
 	{Name: varLogLevel, Default: "info", Meaning: "log level: debug, info, warn or error"},
 	{Name: varDrainTimeout, Default: "110s", Meaning: "time a SIGTERM drain may take, a positive Go duration of at most 120s"},
 	{Name: varMediaMax, Default: "104857600", Meaning: "largest attachment in bytes FetchMedia serves (100 MiB)"},
-	{Name: varBudgetMinute, Default: "0", Meaning: "sends per minute the runner allows, 1 to 100000; 0 is off; when only CB_SEND_BUDGET_PER_DAY is set the minute limit is the maximum"},
-	{Name: varBudgetDay, Default: "0", Meaning: "sends per rolling 24 hours the runner allows, 1 to 100000; 0 is off; when only CB_SEND_BUDGET_PER_MINUTE is set the day limit is the maximum"},
+	{Name: varBudgetMinute, Default: "0", Meaning: "sends per minute the runner allows, 1 to 100000; 0 is off"},
+	{Name: varBudgetDay, Default: "0", Meaning: "sends per rolling 24 hours the runner allows, 1 to 100000; 0 is off"},
 	{Name: varRestart, Default: "0", Meaning: "1 starts in disconnected(restart_budget) after more than 5 starts in 10 minutes; 0 is off"},
 }
 

@@ -325,8 +325,8 @@ func TestSendBudget(t *testing.T) {
 		{"off", "", "", false, budget.Limits{}},
 		{"explicit zero", "0", "0", false, budget.Limits{}},
 		{"both", "20", "300", true, budget.Limits{PerMinute: 20, PerDay: 300}},
-		{"minute only leaves the day open", "20", "", true, budget.Limits{PerMinute: 20, PerDay: budget.MaxPerDay}},
-		{"day only leaves the minute open", "0", "300", true, budget.Limits{PerMinute: budget.MaxPerMinute, PerDay: 300}},
+		{"minute only turns the day limit off", "20", "", true, budget.Limits{PerMinute: 20, NoDayLimit: true}},
+		{"day only turns the minute limit off", "0", "300", true, budget.Limits{NoMinuteLimit: true, PerDay: 300}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

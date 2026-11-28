@@ -119,14 +119,12 @@ func (c Config) SendBudget() (limits budget.Limits, enabled bool) {
 	if c.s().sendPerMinute == 0 && c.s().sendPerDay == 0 {
 		return budget.Limits{}, false
 	}
-	limits = budget.Limits{PerMinute: c.s().sendPerMinute, PerDay: c.s().sendPerDay}
-	if limits.PerMinute == 0 {
-		limits.PerMinute = budget.MaxPerMinute
-	}
-	if limits.PerDay == 0 {
-		limits.PerDay = budget.MaxPerDay
-	}
-	return limits, true
+	return budget.Limits{
+		PerMinute:     c.s().sendPerMinute,
+		PerDay:        c.s().sendPerDay,
+		NoMinuteLimit: c.s().sendPerMinute == 0,
+		NoDayLimit:    c.s().sendPerDay == 0,
+	}, true
 }
 
 type view struct {
