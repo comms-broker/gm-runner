@@ -417,15 +417,24 @@ func testLogout(t *testing.T, w *world) {
 	a, r, _ := w.paired(t, Plan{Steps: []Step{{Messages: 1}}}, startOptions{})
 	ctx, cancel := r.ctx()
 	defer cancel()
+	asked := time.Now()
 	resp, err := r.Client.Logout(ctx, &runnerv1.LogoutRequest{})
 	if err != nil {
 		t.Fatalf("Logout: %v", err)
 	}
-	if s := resp.GetStatus(); s.GetState() != runnerv1.EngineState_ENGINE_STATE_DISCONNECTED || s.GetReason() != runnerv1.DisconnectReason_DISCONNECT_REASON_LOGGED_OUT || s.GetPaired() {
-		t.Errorf("Logout status %s, want disconnected(logged_out) and not paired", describeStatus(s))
+	if s := resp.GetStatus(); s.GetState() != runnerv1.EngineState_ENGINE_STATE_UNPAIRED || s.GetReason() != runnerv1.DisconnectReason_DISCONNECT_REASON_UNSPECIFIED || s.GetPaired() {
+		t.Errorf("Logout status %s, want unpaired without a reason and not paired", describeStatus(s))
 	}
 	a.waitEmptyStore(t)
-	r.waitState(waitDefault, runnerv1.EngineState_ENGINE_STATE_DISCONNECTED, runnerv1.DisconnectReason_DISCONNECT_REASON_LOGGED_OUT)
+	r.waitState(waitDefault, runnerv1.EngineState_ENGINE_STATE_UNPAIRED, runnerv1.DisconnectReason_DISCONNECT_REASON_UNSPECIFIED)
+	var reported []string
+	eventually(t, waitDefault, "an engine.state event for the logout", func() (bool, string) {
+		reported = states(a.eventsSince(t, asked))
+		return len(reported) > 0, "none"
+	})
+	if !slices.Equal(reported, []string{"unpaired"}) {
+		t.Errorf("the logout was reported as %v, want one unpaired", reported)
+	}
 	r.pair()
 	r.waitConnected(connectTimeout)
 	checkDeviceStore(t, a)
