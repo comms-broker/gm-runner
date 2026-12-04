@@ -151,12 +151,13 @@ func TestLogoutThroughLibgm(t *testing.T) {
 
 func TestRefusedConversationIsFetchedOnTheNextConnection(t *testing.T) {
 	google := newFakeGoogle()
-	asked := make(chan string, 4)
+	asked, opened := make(chan string, 4), make(chan struct{})
 	google.answers = map[gmproto.ActionType]func([]byte) proto.Message{
 		gmproto.ActionType_GET_CONVERSATION: func(b []byte) proto.Message {
 			var req gmproto.GetConversationRequest
 			_ = proto.Unmarshal(b, &req)
 			asked <- req.GetConversationID()
+			<-opened
 			return &gmproto.GetConversationResponse{Conversation: directRCS()}
 		},
 	}
@@ -191,7 +192,9 @@ func TestRefusedConversationIsFetchedOnTheNextConnection(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- c.Connect(ctx, 2) }()
 	stream := <-google.streams
-	if _, err := stream.Write([]byte("[[")); err != nil {
+	_, err := stream.Write([]byte("[["))
+	close(opened)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err := <-done; err != nil {
