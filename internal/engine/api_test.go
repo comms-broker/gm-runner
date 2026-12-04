@@ -78,21 +78,19 @@ func TestLogout(t *testing.T) {
 		h := newHarness(t, c)
 		h.start(0)
 		h.connected()
+		before := h.reported()
 		done := make(chan error, 1)
 		go func() { done <- h.e.Logout(context.Background()) }()
 		h.notes.WaitFor(t, enginetest.Note{Kind: "logout_failed", Attempt: 1})
-		h.wait(engine.StateDisconnected, engine.ReasonLoggedOut, false)
+		h.wait(engine.StateUnpaired, "", false)
 		if blob, _ := c.Session(); blob != nil {
 			t.Fatal("the session survived a logout whose remote unpair is still being retried")
 		}
 		if _, wipes, _ := c.counts(); wipes != 1 {
 			t.Fatalf("wipes before the remote unpair succeeded = %d, want 1", wipes)
 		}
-		if _, err := h.e.PairQR(context.Background()); !errors.Is(err, engine.ErrPairingNotAllowed) {
-			t.Fatalf("PairQR during the logout = %v", err)
-		}
-		if err := h.e.Connect(); err == nil {
-			t.Fatal("Connect during the logout succeeded")
+		if err := h.e.Connect(); !errors.Is(err, engine.ErrNotPaired) {
+			t.Fatalf("Connect during the logout = %v", err)
 		}
 		if _, err := h.e.Send(context.Background(), engine.SendRequest{ID: engine.WireID("x"), Chat: chat(t, "1"), Text: "x"}); !errors.Is(err, engine.ErrNotConnected) {
 			t.Fatalf("Send during the logout = %v", err)
@@ -102,13 +100,14 @@ func TestLogout(t *testing.T) {
 		if err := <-done; err != nil {
 			t.Fatalf("Logout = %v", err)
 		}
-		h.wait(engine.StateDisconnected, engine.ReasonLoggedOut, false)
+		h.wait(engine.StateUnpaired, "", false)
 		if _, wipes, logouts := c.counts(); wipes == 0 || logouts != 2 {
 			t.Fatalf("wipes %d, logouts %d", wipes, logouts)
 		}
 		if st := h.e.Status(); st.Identity != "" {
 			t.Fatalf("identity after logout = %q", st.Identity)
 		}
+		h.unpairedOnce(before)
 		if _, err := h.e.PairQR(context.Background()); err != nil {
 			t.Fatalf("PairQR after logout = %v", err)
 		}
@@ -129,7 +128,7 @@ func TestLogout(t *testing.T) {
 		}
 		h.clock.WaitTimer(t, 2*time.Second)
 		h.clock.Advance(2 * time.Second)
-		h.wait(engine.StateDisconnected, engine.ReasonLoggedOut, false)
+		h.wait(engine.StateUnpaired, "", false)
 	})
 	t.Run("without a session", func(t *testing.T) {
 		h := newHarness(t, newMock(false))
@@ -138,6 +137,94 @@ func TestLogout(t *testing.T) {
 			t.Fatalf("Logout = %v", err)
 		}
 		h.wait(engine.StateUnpaired, "", false)
+	})
+	t.Run("a session paired while the remote unpair is retried survives its end", func(t *testing.T) {
+		c := newMock(true, owner)
+		c.logoutErrs = []error{errTransient}
+		h := newHarness(t, c)
+		h.start(0)
+		h.connected()
+		done := make(chan error, 1)
+		go func() { done <- h.e.Logout(context.Background()) }()
+		h.notes.WaitFor(t, enginetest.Note{Kind: "logout_failed", Attempt: 1})
+		epoch := pairQR(t, h)
+		c.setPaired(true, owner)
+		c.emit(engine.Paired{Epoch: epoch, Numbers: []string{owner}})
+		h.connected()
+		h.clock.WaitTimer(t, 2*time.Second)
+		h.clock.Advance(2 * time.Second)
+		if err := <-done; err != nil {
+			t.Fatalf("Logout = %v", err)
+		}
+		h.wait(engine.StateConnected, "", true)
+		if _, wipes, logouts := c.counts(); wipes != 1 || logouts != 2 {
+			t.Fatalf("wipes %d, logouts %d", wipes, logouts)
+		}
+	})
+	t.Run("from a stopped state", func(t *testing.T) {
+		for reason, stop := range map[engine.Reason]func(uint64) engine.Event{
+			engine.ReasonReplaced:       func(epoch uint64) engine.Event { return engine.Replaced{Epoch: epoch} },
+			engine.ReasonOutdated:       func(epoch uint64) engine.Event { return engine.Outdated{Epoch: epoch} },
+			engine.ReasonConnectFailure: func(epoch uint64) engine.Event { return engine.ConnectFailure{Epoch: epoch} },
+		} {
+			h := newHarness(t, newMock(true, owner))
+			h.start(0)
+			call := h.connected()
+			h.c.emit(stop(call.epoch))
+			h.wait(engine.StateDisconnected, reason, true)
+			before := h.reported()
+			if err := h.e.Logout(context.Background()); err != nil {
+				t.Fatalf("Logout after %s = %v", reason, err)
+			}
+			h.unpairedOnce(before)
+			if _, err := h.e.PairQR(context.Background()); err != nil {
+				t.Fatalf("PairQR after %s and a logout = %v", reason, err)
+			}
+		}
+	})
+	t.Run("in the restart budget without a session", func(t *testing.T) {
+		h := newHarness(t, newMock(false))
+		h.start(engine.MaxRecentStarts + 1)
+		h.wait(engine.StateDisconnected, engine.ReasonRestartBudget, false)
+		if err := h.e.Logout(context.Background()); err != nil {
+			t.Fatalf("Logout = %v", err)
+		}
+		h.wait(engine.StateUnpaired, "", false)
+		if _, err := h.e.PairQR(context.Background()); err != nil {
+			t.Fatalf("PairQR after the logout = %v", err)
+		}
+	})
+	t.Run("while connecting", func(t *testing.T) {
+		h := newHarness(t, newMock(true, owner))
+		h.start(0)
+		call := h.c.nextConnect(t)
+		h.wait(engine.StateConnecting, "", true)
+		before := h.reported()
+		if err := h.e.Logout(context.Background()); err != nil {
+			t.Fatalf("Logout = %v", err)
+		}
+		if call.ctx.Err() == nil {
+			t.Fatal("the dial outlived the logout")
+		}
+		h.c.emit(engine.LoggedOut{Epoch: call.epoch})
+		h.unpairedOnce(before)
+		h.c.noConnect(t)
+		if _, err := h.e.PairQR(context.Background()); err != nil {
+			t.Fatalf("PairQR after the logout = %v", err)
+		}
+	})
+	t.Run("after the phone unpaired", func(t *testing.T) {
+		h := newHarness(t, newMock(true, owner))
+		h.start(0)
+		call := h.connected()
+		h.c.setPaired(false)
+		h.c.emit(engine.LoggedOut{Epoch: call.epoch})
+		h.wait(engine.StateDisconnected, engine.ReasonLoggedOut, false)
+		before := h.reported()
+		if err := h.e.Logout(context.Background()); err != nil {
+			t.Fatalf("Logout = %v", err)
+		}
+		h.unpairedOnce(before)
 	})
 	t.Run("stopping ends the wait", func(t *testing.T) {
 		c := newMock(true, owner)
@@ -163,14 +250,35 @@ func TestLogout(t *testing.T) {
 		h.notes.WaitFor(t, enginetest.Note{Kind: "logout_failed", Attempt: 1})
 		done := make(chan error, 1)
 		go func() { done <- h.e.Logout(context.Background()) }()
-		h.wait(engine.StateDisconnected, engine.ReasonLoggedOut, true)
+		h.flush()
+		if st := h.e.Status(); st.State != engine.StateDisconnected || st.Reason != engine.ReasonOwnerMismatch {
+			t.Fatalf("status while the rejected session is being unpaired = %+v", st)
+		}
 		h.clock.WaitTimer(t, 2*time.Second)
 		h.clock.Advance(2 * time.Second)
 		if err := <-done; err != nil {
 			t.Fatalf("Logout = %v", err)
 		}
-		h.wait(engine.StateDisconnected, engine.ReasonLoggedOut, false)
+		h.wait(engine.StateUnpaired, "", false)
 	})
+}
+
+func (h *harness) reported() int {
+	h.t.Helper()
+	enginetest.Eventually(h.t, func() bool {
+		states, st := h.notes.States(), h.e.Status()
+		return len(states) > 0 && states[len(states)-1].State == st.State && states[len(states)-1].Reason == st.Reason
+	}, "the current state to be reported")
+	return len(h.notes.States())
+}
+
+func (h *harness) unpairedOnce(before int) {
+	h.t.Helper()
+	h.wait(engine.StateUnpaired, "", false)
+	h.reported()
+	if states := h.notes.States()[before:]; len(states) != 1 || states[0].State != engine.StateUnpaired || states[0].Reason != "" || states[0].Paired || states[0].Identity != "" {
+		h.t.Fatalf("the logout was reported as %+v, want one unpaired", states)
+	}
 }
 
 func TestCancelPair(t *testing.T) {

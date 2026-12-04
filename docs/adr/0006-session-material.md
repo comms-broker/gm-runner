@@ -14,7 +14,8 @@ Status: accepted
 - A user `Logout` is durable at once: the engine calls `Client.Detach`, which wipes the
   session locally (so `SessionChanged` deletes the stored row) and returns a closure that
   unpairs at Google with a copy of the credentials held only in memory; the engine retries
-  that closure with backoff. A restart before the remote unpair succeeds comes up `unpaired`
+  that closure with backoff. The state is `unpaired` at once and `Pair` is allowed while the
+  closure is retried; it holds its own credentials, so it cannot touch a newer session. A restart before the remote unpair succeeds comes up `unpaired`
   and leaves the browser listed on the phone until the user removes it there. The owner
   check's own unpair still uses `Logout` and keeps the session until Google confirms,
   because a restarted runner checks that session again and refuses its data.

@@ -322,7 +322,7 @@ func TestLogoutEmptiesTheDeviceStore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Logout = %v", err)
 	}
-	if resp.GetStatus().GetPaired() {
+	if st := resp.GetStatus(); st.GetPaired() || st.GetState() != runnerv1.EngineState_ENGINE_STATE_UNPAIRED || st.GetReason() != runnerv1.DisconnectReason_DISCONNECT_REASON_UNSPECIFIED {
 		t.Fatalf("Logout status %v", resp.GetStatus())
 	}
 	eventually(t, "the device store to be emptied", func() bool { return e.deviceRows() == 0 })
