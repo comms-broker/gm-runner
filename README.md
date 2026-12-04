@@ -88,6 +88,8 @@ Pairing is driven by the `Pair` RPC with a bearer token. A runner with a stored 
 - QR: `PAIR_METHOD_QR` streams QR payloads, each replacing the last, until the phone scans one; then `succeeded` or `rejected`.
 - Google account: `PAIR_METHOD_GOOGLE_ACCOUNT` takes the user's Google cookies in the request and streams the emoji the user confirms on the phone.
 
+An explicit `Logout` ends in `unpaired` and an unpairing by the phone or by Google in `disconnected(logged_out)`; `Pair` works again from both.
+
 The phone's number must equal `CB_EXPECTED_NUMBER`. Another number ends the pairing with `OWNER_MISMATCH`, the session is unpaired at Google and every device-store row of the account is deleted. QR payloads, emoji and cookies go only to the caller and the sealed session; they never reach logs, events or metrics.
 
 ## What it writes
